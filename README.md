@@ -36,6 +36,8 @@ Riskability gives distribution advisories precedence over upstream version range
 
 ## Install and verify
 
+**Do I need Splunk CIM?** Inventory matching, Findings and Routes work without the Splunk Common Information Model (CIM) add-on. Routes needs permitted firewall traffic. You can read it directly from an index. The [standard Network Traffic model](#choosing-a-firewall-source) requires the CIM add-on.
+
 1. **Get the package.** Download a published version from [GitHub Releases](https://github.com/chaugan/riskability/releases) or [Splunkbase](https://splunkbase.splunk.com/app/9583). For the exact source shown here, [build the packages](#build-and-test). Published versions can differ from this branch.
 2. **Install the app.** On a single Splunk Enterprise instance with KV Store running, open **Manage Apps → Install app from file** and choose `riskability-<version>.spl`. For distributed deployments, [configure the indexing tier and search heads first](docs/enterprise-deployment.md).
 3. **Load definitions.** Use **Setup** on first launch and **Administration → Feed administration** for updates. The app ships without vulnerability definitions. For an offline installation, download the feed builder, run it on a connected machine and import the resulting bundle. [Feed and installation instructions](app/riskability/README.md)
@@ -56,7 +58,9 @@ Open **Administration → Data sources**. The **transport** determines how updat
 | An integration that can send batches | Push | The producer uses authenticated delivery and a per-source token. |
 | A single export to inspect | File or pasted export | Each import covers one submission. Repeat it manually or select an automated transport. |
 
-The 17 profiles cover vendor records, Splunk CIM fields, SBOMs and custom mappings. Direct API support varies by endpoint. Verify a stable device ID and check the preview before applying. Use a complete snapshot only when the export covers the entire declared scope. Missing rows in a delta leave previous records in place.
+The 17 profiles cover vendor records, Splunk CIM fields, SBOMs and custom mappings. **CIM profiles** read records that already have matching fields. They work without the add-on or model acceleration. Selecting a profile leaves your firewall source unchanged.
+
+Direct API support varies by endpoint. Verify a stable device ID and check the preview before applying. Use a complete snapshot only when the export covers the entire declared scope. Missing rows in a delta leave previous records in place.
 
 [Onboarding and identity mapping](docs/data-sources.md) · [Formats and fields](docs/source-formats.md) · [Vendor API support](docs/source-api.md#summary-matrix) · [Directory and push delivery](docs/source-delivery.md)
 
@@ -90,9 +94,21 @@ Choose **Use whole subnet** for the final destination. The last connection cover
 
 **How to read the result.** A hop represents an observation within the time window. Separate observations can occur in any order. The network exposure filter excludes local-only CVEs. Neither the CVE classification nor permitted traffic establishes a successful login, remote control or a continuous session. [Evidence, attribution and limits](docs/ROUTE-EVIDENCE.md)
 
+### Choosing a firewall source
+
+Open **Administration → Firewall data source**. This choice applies to Network evidence, Routes and traffic-based prioritization.
+
+| Source | CIM add-on required? | What to configure |
+|---|---|---|
+| **Index (raw events)** | No | Select the firewall index and map source, destination, destination port, protocol and the permitted action. No model acceleration is needed. |
+| **Accelerated data model (tstats)** with the standard `Network_Traffic.All_Traffic` dataset | Yes | Install the [Splunk CIM add-on](https://splunkbase.splunk.com/app/1621) if absent, map firewall events into Network Traffic and enable acceleration. |
+| **Accelerated data model (tstats)** with a compatible custom model | No | Enter the model, dataset and corresponding field names. Enable acceleration on that model. |
+
+Both source types support **Snapshot** and **Incremental** collection. In data model mode, **Test source**, **Show top 100 edges** and scheduled snapshots read only accelerated summaries. Cover the full lookback and check freshness before relying on empty results. Incremental model jobs can also read unsummarized events for the hours they process.
+
 ### Firewall capacity
 
-In **Administration → Firewall data source**, choose an index or an accelerated CIM Network Traffic data model. The default collection mode is **Snapshot** with a **30-day lookback**. Available windows are 1, 3, 7, 14, 30, 60 and 90 days. **Incremental** collection stores hourly groups and revisits recent hours for late arrivals. It needs a dedicated summary index.
+The default collection mode is **Snapshot** with a **30-day lookback**. Available windows are 1, 3, 7, 14, 30, 60 and 90 days. **Incremental** collection stores hourly groups and revisits recent hours for late arrivals. It needs a dedicated summary index for either source.
 
 ![Firewall capacity showing 11,636 permitted events grouped into 104 services and 67 IP pairs, alongside a separate acceleration check](docs/screenshots/build-208/firewall-capacity.png)
 

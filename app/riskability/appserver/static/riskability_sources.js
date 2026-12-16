@@ -1210,6 +1210,12 @@
         var example = Object.prototype.hasOwnProperty.call(PROFILE_EXAMPLES, id)
             ? PROFILE_EXAMPLES[id]
             : "Compare the source fields with the sample records in Preview impact. Use Field mapping to supply any missing fields.";
+        if (id.indexOf("cim_") === 0) {
+            example += " This profile reads existing fields without the CIM add-on or model acceleration.";
+            if (id === "cim_network") {
+                example += " For Routes, configure Firewall data source separately.";
+            }
+        }
         if (ui.profileExample.textContent !== example) {
             ui.profileExample.textContent = example;
         }

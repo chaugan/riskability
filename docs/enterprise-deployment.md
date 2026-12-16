@@ -1,6 +1,8 @@
 # Riskability on clustered Splunk Enterprise
 
-Use the accelerated CIM Network Traffic model when it already covers the permitted events required for the assessment. For large volumes, pair it with **Incremental** collection. **Snapshot** remains the default. Changing this setting can start a large historical collection, so plan the change for an approved window.
+**Splunk CIM is optional.** Raw firewall indexes support Routes and both collection modes without model acceleration. To use the standard `Network_Traffic.All_Traffic` dataset, deploy the [Splunk Common Information Model add-on](https://splunkbase.splunk.com/app/1621), map the permitted events and enable acceleration across the lookback. A compatible custom model with its own dataset and field mapping can also supply the data without CIM.
+
+For large volumes, consider pairing an accelerated model with **Incremental** collection. **Snapshot** remains the default. Changing this setting can start a large historical collection, so plan the change for an approved window.
 
 ## Deploy in dependency order
 

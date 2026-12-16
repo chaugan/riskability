@@ -123,8 +123,8 @@
         } else {
             var using=c.source==='datamodel';
             badge(panel,['neutral',using?'Data model':'Raw index']);
-            el(panel,'p','',using?'No comparison has been recorded for this configuration.':'The collector reads the firewall index directly.');
-            note(panel,'Incremental model collection compares summary counts with the same interval including unsummarized events.');
+            el(panel,'p','',using?'No comparison has been recorded for this configuration.':'Direct index collection needs no CIM add-on or model acceleration.');
+            if (using) note(panel,'Incremental model collection compares summary counts with the same interval including unsummarized events.');
             var link=el(panel,'a','','Review collection settings ↗');link.href='riskability_firewall';
         }
     }

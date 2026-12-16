@@ -16,6 +16,8 @@ Native swinv collection continues automatically. Install the Riskability search-
 
 ## Choosing an adapter profile
 
+CIM profiles read records that already use Splunk Common Information Model field names. They need no CIM add-on or data model acceleration. For Routes, configure **Administration → Firewall data source** separately. The standard Network Traffic model requires the CIM add-on. Direct index collection works without it.
+
 An **adapter profile** is a set of rules for reading the fields in your data. For example, the Defender profile reads `DeviceId` as the device ID, `SoftwareName` as the product name and `SoftwareVersion` as the installed version. **Transport** controls how those records arrive. **Input format** describes how a file is encoded, such as CSV or JSON.
 
 | What the incoming records look like | Adapter profile | Transport |

@@ -68,7 +68,7 @@
     // sees an index box and wonders whether to fill it in. Both groups are
     // saved regardless; the mode decides which one the macro is generated
     // from, and switching back later finds the old values still there.
-    var MODE = ["mode", "Source", "Where edges come from. Index: raw events, reduced on every run. Accelerated data model: tstats over a model that is already summarised on the indexers; the right choice for a real firewall volume.", "select",
+    var MODE = ["mode", "Source", "", "select",
                 [["index", "Index (raw events)"], ["datamodel", "Accelerated data model (tstats)"]]];
     var INDEX_FIELDS = [
         ["index", "Index", "The index holding the firewall's flow events. Empty = not configured.", "text"],
@@ -81,7 +81,7 @@
         ["action_field", "Action field", "Only permitted flows are edges. Empty skips the filter.", "text"]
     ];
     var DM_FIELDS = [
-        ["datamodel", "Data model", "CIM default Network_Traffic. Test and snapshot use accelerated data only. Incremental jobs can read unsummarized data for the requested hours.", "text"],
+        ["datamodel", "Data model", "Enable acceleration for the full lookback. Tests, previews and snapshots use only accelerated summaries. Incremental jobs can also read unsummarized events for the selected hours.", "text"],
         ["dm_object", "Dataset", "The dataset within the model. CIM default All_Traffic.", "text"],
         ["dm_src_field", "Source address field", "As the model exposes it, dataset-prefixed. CIM default All_Traffic.src.", "text"],
         ["dm_dest_field", "Destination address field", "CIM default All_Traffic.dest.", "text"],
@@ -159,8 +159,7 @@
         }
         if (!data.configured) {
             root.appendChild(status("rk-warn", "Not configured.",
-                "No index is named, so the network evidence pipeline reads nothing and "
-                + "every grade is unknown. Fill in the source below, test it, then save."));
+                "Choose a firewall index or data model, test the mapping, then save. Until then, network evidence is unknown."));
         } else if (stale.length) {
             root.appendChild(status("rk-bad", "The macros on this search head are not what these settings generate.",
                 "Out of step: " + stale.join(", ") + ". Check configuration replication and any local overrides. "
@@ -176,7 +175,7 @@
                 : (" Snapshot collection over " + lbDays + " days.");
             root.appendChild(status("rk-good", "Configured.",
                 (cfg.mode === "datamodel"
-                    ? "Edges come from tstats over " + cfg.datamodel + "." + cfg.dm_object + " (accelerated)."
+                    ? "Traffic source is " + cfg.datamodel + "." + cfg.dm_object + ". Check acceleration coverage in Firewall capacity."
                     : "Edges are read from index " + cfg.index + (cfg.sourcetype ? ", sourcetype " + cfg.sourcetype : "") + ".")
                 + collSummary
                 + " The macros match these settings."));
@@ -232,6 +231,8 @@
         var modeForm = el("div", "rk-fw-form");
         var modeInput = field(MODE, modeForm);
         root.appendChild(modeForm);
+        var sourceHelp = document.getElementById(modeInput.getAttribute("aria-describedby"));
+        sourceHelp.setAttribute("aria-live", "polite");
 
         var indexGroup = el("div", "rk-fw-form rk-fw-group");
         indexGroup.id = "rk-fw-group-index";
@@ -244,6 +245,9 @@
 
         function showMode() {
             var dm = modeInput.value === "datamodel";
+            sourceHelp.textContent = dm
+                ? "The standard Network_Traffic.All_Traffic dataset requires the Splunk Common Information Model (CIM) add-on and mapped firewall events. A compatible custom model works without CIM."
+                : "No CIM add-on or model acceleration required. Map your raw firewall fields below. Both Snapshot and Incremental support this source.";
             indexGroup.hidden = dm;
             dmGroup.hidden = !dm;
         }

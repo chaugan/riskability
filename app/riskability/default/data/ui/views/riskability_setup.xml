@@ -33,6 +33,12 @@
             review optional settings. AI analysis starts disabled. The enabled
             traffic rule needs a configured firewall source and a verified service match.
           </p>
+          <p>
+            <b>Splunk CIM is optional.</b> Inventory, Findings and Routes work without it.
+            For Routes, connect firewall logs under <b>Administration &#8594; Firewall data source</b>.
+            Choose <b>Index (raw events)</b> to read logs directly. The standard Network Traffic
+            data model requires the Splunk Common Information Model (CIM) add-on.
+          </p>
           <p class="rk-dim">
             This needs an administrator. The controls below write through Splunk's
             configuration service and are gated on capabilities granted to

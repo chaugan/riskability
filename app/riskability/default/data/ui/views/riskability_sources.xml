@@ -39,7 +39,9 @@
 
           <h4>Connecting indexed Splunk sources</h4>
           <p>
-            Choose <b>Splunk index</b> when events already land in an index on this deployment, including Splunk CIM Inventory, Endpoint Ports, Network Traffic, or Vulnerabilities sourcetypes. Name the index, sourcetype, lookback window in days, and schedule interval in minutes.
+            Choose <b>Splunk index</b> when events already land in an index on this deployment. Name the index, sourcetype, lookback window in days, and schedule interval in minutes.
+            The Splunk Common Information Model (CIM) profiles for Inventory, Endpoint Ports, Network Traffic and Vulnerabilities read existing fields without the CIM add-on or model acceleration.
+            Configure traffic for Routes separately under <b>Administration &#8594; Firewall data source</b>.
           </p>
           <ul>
             <li>Indexed sources always run in delta mode on the configured schedule (5 to 10080 minutes in multiples of 5). No file upload is required.</li>

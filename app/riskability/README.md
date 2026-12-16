@@ -18,6 +18,15 @@ On a standalone instance you can also run `splunk install app riskability-<versi
 
 For clusters, read `enterprise-deployment.md` included in the search app archive or the [online deployment guide](https://github.com/chaugan/riskability/blob/main/docs/enterprise-deployment.md). Verify session affinity during uploads, shared source inboxes and access to credentials on each eligible member. Include KV Store and local settings in backups.
 
+## When do I need Splunk CIM?
+
+Inventory matching, Findings and Routes work without the Splunk Common Information Model (CIM) add-on. CIM adapter profiles in **Data sources** read existing fields and require no data model or acceleration. Configure permitted traffic separately under **Administration → Firewall data source** for Routes, Network evidence and traffic-based prioritization.
+
+- **Index (raw events)** works without CIM or model acceleration. Map your address, destination port, protocol and action fields.
+- **Accelerated data model (tstats)** defaults to `Network_Traffic.All_Traffic`. The standard model requires the [Splunk CIM add-on](https://splunkbase.splunk.com/app/1621). Map firewall events into Network Traffic and enable acceleration. A compatible custom model can be used without the CIM add-on by specifying its dataset and fields.
+
+In model mode, tests, previews and snapshots use only accelerated summaries. Check that acceleration covers the lookback and that recent events appear. Incremental model collection can also read unsummarized events for the hours being processed. Incremental collection requires a dedicated summary index with either source.
+
 ## Load vulnerability definitions
 
 A fresh installation opens **Setup**. Return through **Administration → Feed administration** for updates. No vulnerability data ships with the app.

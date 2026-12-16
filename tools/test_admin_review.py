@@ -1421,6 +1421,21 @@ def test_firewall_and_escalations():
         env.loadScript({json.dumps(fw_js)});
         await env.flushMicrotasks();
 
+        const mode = env.document.getElementById("rk-fw-mode");
+        const guidance = env.document.getElementById(mode.getAttribute("aria-describedby"));
+        const rawHelp = guidance.textContent;
+        mode.value = "datamodel";
+        mode.dispatchEvent({{type: "change", target: mode}});
+        const modelHelp = guidance.textContent;
+        mode.value = "index";
+        mode.dispatchEvent({{type: "change", target: mode}});
+        const cimGuidance = rawHelp.includes("No CIM add-on") &&
+            modelHelp.includes("Network_Traffic.All_Traffic") &&
+            modelHelp.includes("requires the Splunk Common Information Model") &&
+            modelHelp.includes("custom model works without CIM") &&
+            guidance.textContent === rawHelp && guidance.getAttribute("aria-live") === "polite" &&
+            !guidance.className.includes("rk-help-note");
+
         // Clicking Test disables all 3 action buttons while in flight
         env.document.getElementById("rk-fw-test").click();
         const allDisabledDuringTest =
@@ -1444,6 +1459,7 @@ def test_firewall_and_escalations():
         const errText = env.document.querySelector(".rk-fw-result").textContent;
 
         return {{
+            cimGuidance,
             allDisabledDuringTest,
             saveText,
             focusAfterSave,
@@ -1452,6 +1468,8 @@ def test_firewall_and_escalations():
             hasLiveStatus: !!env.document.querySelector(".rk-status.rk-status-live"),
         }};
     """)
+    check("Firewall describes CIM requirements for both source modes with panel notes off",
+          res_fw["cimGuidance"])
     check("Firewall disables all action buttons while a request is in flight",
           res_fw["allDisabledDuringTest"])
     check("Firewall Save displays persistent confirmation after reload and restores focus",

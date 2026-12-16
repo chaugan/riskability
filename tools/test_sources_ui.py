@@ -779,6 +779,8 @@ async function runTests() {
         profileSelect.value = option.value;
         profileSelect.dispatchEvent("change");
         assert(example.textContent && !example.textContent.includes("Compare the source fields"));
+        assert.strictEqual(example.textContent.includes("without the CIM add-on"), option.value.startsWith("cim_"));
+        assert.strictEqual(example.textContent.includes("configure Firewall data source separately"), option.value === "cim_network");
         examples.add(example.textContent);
     }
     assert.strictEqual(examples.size, 17, "Each supported profile has its own example");

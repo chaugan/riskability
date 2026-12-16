@@ -7,13 +7,9 @@
       <html>
         <div class="rk-status rk-warn rk-help-note" style="margin:0 0 8px;">
           <b>Firewall evidence can affect priority when an escalation rule uses confirmed traffic.</b>
-          <span>With no index named, every Network evidence row reads <i>unknown</i>,
-          which is the correct answer for a site that has not connected its firewall
-          logs. Naming one lets the pipeline grade a port <i>confirmed observed</i>
-          when a permitted flow from a declared entry point reached it, and, only
-          where a <i>constant</i> pressure entry point is declared, <i>not observed</i>
-          when none did. Test the mapping before saving: a source that yields no edges
-          produces a page of unknowns that reads as a fact about the network.</span>
+          <span>Without a firewall source, Network evidence reports <i>unknown</i>.
+          Test your mapping before saving. Check that permitted events from a known
+          source appear with the expected destination, port and protocol.</span>
           <span>Saving writes one settings stanza (<tt>riskability_firewall.conf</tt>) and
           regenerates the <tt>riskability_fw_*</tt> macros from it through Splunk's
           configuration service without editing saved searches. Edit the settings, not
@@ -22,6 +18,13 @@
         <div class="rk-fw-notes rk-help-note">
           <div class="rk-fw-notes-title">Collection options and cluster requirements</div>
           <dl class="rk-fw-notes-list">
+            <dt>When do I need CIM?</dt>
+            <dd><b>Index (raw events)</b> supports Routes and both collection modes without CIM or model acceleration.
+            For the standard <tt>Network_Traffic.All_Traffic</tt> dataset, install the
+            <a href="https://splunkbase.splunk.com/app/1621" target="_blank" rel="noopener noreferrer">Splunk Common Information Model (CIM) add-on</a>
+            if needed and map the firewall logs into Network Traffic.
+            You can also use a compatible custom model without CIM by entering its dataset and field names.</dd>
+
             <dt>Snapshot budget</dt>
             <dd><b>Snapshot</b> mode (default) preserves existing installations by running a
             single search across the full <tt>lookback_days</tt> window on every scheduled run.
@@ -56,11 +59,11 @@
             late-event coverage at the cost of extra per-run search work.</dd>
 
             <dt>Accelerated coverage</dt>
-            <dd>Snapshot mode and interactive probes use <tt>tstats summariesonly=true</tt>.
-            Keep the accelerated range at least as wide as your lookback. Missing summaries can omit traffic.
-            Incremental mode uses acceleration with a raw fallback for the bounded capture or repair interval.
-            Firewall capacity compares event counts with the summaries-only result. A lagging model
-            can increase search cost.</dd>
+            <dd>For either data model, enable acceleration across the full lookback.
+            <b>Test source</b>, <b>Show top 100 edges</b> and scheduled snapshots read only accelerated
+            summaries (<tt>tstats summariesonly=true</tt>). Missing summaries can omit traffic.
+            Incremental model jobs can also read unsummarized events for the hours they process.
+            Check <a href="riskability_capacity">Firewall capacity</a> for coverage.</dd>
 
             <dt>Credentials</dt>
             <dd>No external credentials, API keys, or stored passwords are used or saved by this
