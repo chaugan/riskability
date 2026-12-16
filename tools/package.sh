@@ -79,19 +79,20 @@ for app in "${APPS[@]}"; do
   rm -rf "$STAGE/$app/bin/splunklib/ai"
 
   # Build artefacts. AppInspect fails a package containing bytecode.
-  find "$STAGE/$app" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+  find "$STAGE/$app" -type d \( -name '__pycache__' -o -name '.ruff_cache' -o -name '.pytest_cache' \) \
+    -prune -exec rm -rf {} +
   find "$STAGE/$app" \( -name '*.pyc' -o -name '.DS_Store' -o -name '*.swp' \) -delete 2>/dev/null || true
 
   # A modular input script that is not executable is never introspected, and
   # Splunk says nothing about why the input does not appear.
   # Splunkbase: "files that indicate they are executable must actually be
-  # executable". Every entry point here carries a shebang, so the exec bit has
-  # to match or the submission is rejected on a technicality. Enforced at
-  # package time rather than trusted to the checkout, because a tree cloned
-  # with a umask that drops the bit would ship a package that fails review.
+  # executable". Include Splunk-dispatched Python entry points without a shebang.
   for f in "$STAGE/$app"/bin/*.py; do
     [ -f "$f" ] || continue
-    head -1 "$f" | grep -q '^#!' && chmod +x "$f"
+    case "$f" in
+      *_cmd.py|*_rest.py) chmod 755 "$f" ;;
+      *) if head -1 "$f" | grep -q '^#!'; then chmod 755 "$f"; fi ;;
+    esac
   done
 
   tar -C "$STAGE" -czf "$DIST/${app}-${VERSION}.spl" "$app"
@@ -111,6 +112,11 @@ echo "packages in $DIST"
 echo
 echo "verifying package contents"
 fail=0
+
+# Audit the actual release files, including untracked files copied during staging.
+archives=()
+for app in "${APPS[@]}"; do archives+=("$DIST/${app}-${VERSION}.tar.gz"); done
+python3 "$ROOT/tools/splunkbase_audit.py" "${archives[@]}" || fail=1
 
 # List each archive ONCE into a file, then grep the file.
 #
