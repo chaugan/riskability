@@ -3,26 +3,33 @@
   <view name="riskability_overview"/>
   <view name="riskability_executive"/>
   <view name="riskability_findings"/>
-  <view name="riskability_remediation"/>
-  <view name="riskability_mitre"/>
-  <view name="riskability_exposure"/>
+  <collection label="Prioritize &amp; track">
+    <view name="riskability_exposure"/>
+    <view name="riskability_remediation"/>
+    <view name="riskability_mitre"/>
+    <view name="riskability_exceptions"/>
+    <view name="riskability_ai"/>
+  </collection>
   <collection label="Hosts">
     <view name="riskability_hosts"/>
+    <view name="riskability_evidence"/>
     <view name="riskability_host"/>
   </collection>
   <collection label="Network analysis">
     <view name="riskability_netevidence"/>
     <view name="riskability_routes"/>
   </collection>
-  <view name="riskability_coverage"/>
-  <view name="riskability_exceptions"/>
-  <view name="riskability_cve"/>
-  <view name="riskability_ai"/>
+  <collection label="Reference">
+    <view name="riskability_coverage"/>
+    <view name="riskability_cve"/>
+  </collection>
   <collection label="Administration">
     <view name="riskability_admin"/>
+    <view name="riskability_sources"/>
     <view name="riskability_ai_settings"/>
     <view name="riskability_escalations"/>
     <view name="riskability_firewall"/>
+    <view name="riskability_capacity"/>
   </collection>
   <view name="search"/>
 </nav>

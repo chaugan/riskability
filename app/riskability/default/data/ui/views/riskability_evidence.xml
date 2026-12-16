@@ -1,0 +1,94 @@
+<form version="1.1" theme="dark" script="riskability_help.js" stylesheet="application.css">
+  <label>Collector evidence</label>
+  <description>Inspect published source records and the evidence behind each asset. Host overview also includes native swinv reports.</description>
+  <fieldset submitButton="false" autoRun="true">
+    <input type="text" token="asset" searchWhenChanged="true">
+      <label>Asset ID or reported name</label>
+      <default>*</default>
+    </input>
+    <input type="text" token="source_id" searchWhenChanged="true">
+      <label>Source</label>
+      <default>*</default>
+    </input>
+    <input type="dropdown" token="evidence_kind" searchWhenChanged="true">
+      <label>Evidence</label>
+      <choice value="*">All records</choice>
+      <choice value="asset">Assets</choice>
+      <choice value="software">Software</choice>
+      <choice value="external_finding">Scanner reports</choice>
+      <choice value="address">Addresses</choice>
+      <choice value="listener">Listeners</choice>
+      <choice value="flow">Permitted flows</choice>
+      <choice value="container">Containers</choice>
+      <choice value="library">Loaded libraries</choice>
+      <choice value="patch">Patches</choice>
+      <choice value="config">Configuration</choice>
+      <choice value="heartbeat">Heartbeats</choice>
+      <default>*</default>
+    </input>
+  </fieldset>
+  <row>
+    <panel>
+      <html><div class="rk-status rk-help-note">A source with higher priority supplies each evidence type for an asset. Equal priorities use source ID order. Reported names can repeat. The asset ID opens the linked host. Scanner reports remain separate from Riskability findings. A matching advisory on the same asset is a lead to review.</div></html>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Collection health by source</title>
+      <table>
+        <search>
+          <query>| `riskability_collection_health`
+| search source_id=$source_id|s$
+| eval Inventory=if(last_data&gt;0,strftime(last_data,"%F %T"),"Awaiting data"), Success=if(last_success&gt;0,strftime(last_success,"%F %T"),"None"), Next=if(next_run&gt;0,strftime(next_run,"%F %T"),"—")
+| sort 0 source_id
+| rename source_id AS Source transport AS Transport health AS Health failures AS Failures records AS Records
+| table Source Transport Health Records Inventory Success Next Failures</query>
+          <earliest>0</earliest><latest>now</latest><refresh>5m</refresh>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">10</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Authority and coverage</title>
+      <table>
+        <search>
+          <query>| `riskability_published_evidence`
+| search (hostname=$asset|s$ OR display_name=$asset|s$) source_id=$source_id|s$ evidence_kind=$evidence_kind|s$
+| stats count AS Records dc(hostname) AS Assets count(eval(stale_after&lt;now())) AS Stale count(coverage) AS Gaps values(provenance) AS Providers max(observed_at) AS Last BY source_id evidence_kind
+| eval Last=strftime(Last,"%F %T")
+| rename source_id AS Source evidence_kind AS Evidence</query>
+          <earliest>0</earliest><latest>now</latest>
+        </search>
+        <option name="drilldown">none</option>
+        <option name="count">10</option>
+      </table>
+    </panel>
+  </row>
+  <row>
+    <panel>
+      <title>Published records</title>
+      <table>
+        <search>
+          <query>| `riskability_published_evidence`
+| search (hostname=$asset|s$ OR display_name=$asset|s$) source_id=$source_id|s$ evidence_kind=$evidence_kind|s$
+| eval Evidence=coalesce(advisory_id,finding_id,name,purl,container_name,executable,patch_id,address,dest_ip,os_id), Seen=strftime(observed_at,"%F %T"), Coverage=case(isnotnull(coverage),coverage,stale_after&lt;now(),"stale",1=1,"reported")
+| eval rk_status="open"
+| lookup riskability_findings_state_lookup hostname cve_id AS advisory_id status AS rk_status OUTPUT finding_key AS related
+| eval Related=if(evidence_kind=="external_finding",coalesce(mvcount(related),0),null())
+| sort 0 hostname evidence_kind Evidence
+| rename hostname AS Host display_name AS Name source_id AS Source evidence_kind AS Kind version AS Version path AS Path status AS Status source_ref AS Batch
+| table Host Name Source Kind Evidence Version Path Coverage Seen Status Related protocol port src_ip dest_ip Batch</query>
+          <earliest>0</earliest><latest>now</latest>
+        </search>
+        <option name="count">20</option>
+        <option name="drilldown">cell</option>
+        <drilldown>
+          <condition field="Host"><link>riskability_host?form.hostname=$row.Host|u$</link></condition>
+        </drilldown>
+      </table>
+    </panel>
+  </row>
+</form>

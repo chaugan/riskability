@@ -88,6 +88,7 @@
        is the difference between "clean" and "not measured yet". -->
   <search id="rk_rollup_age">
     <query>| inputlookup riskability_openstate_host_lookup
+| inputlookup append=true riskability_jobstate_lookup where _key="openstate"
 | stats count AS rk_rows, max(rolled_at) AS rolled
 | eval rolled_label = if(isnull(rolled), "never",
       strftime(rolled, "%Y-%m-%d %H:%M")),
@@ -142,7 +143,7 @@
 | stats max(match_run) AS match_run, sum(findings_produced) AS findings_produced BY hostname
 | where findings_produced &gt; 0
 | lookup riskability_matchstate_lookup hostname OUTPUT folded_run
-| eval acknowledged = if(isnotnull(folded_run) AND abs(tonumber(folded_run) - match_run) &lt; 300, 1, 0)
+| eval acknowledged = if(isnotnull(folded_run) AND tonumber(folded_run)==match_run, 1, 0)
 | where acknowledged == 0
 | stats count AS stale</query>
     <earliest>0</earliest>
@@ -164,7 +165,7 @@
        return one row each; a subsearch limit cannot truncate them. -->
   <search id="rk_open">
     <query>| inputlookup riskability_openstate_host_lookup
-| stats count AS hosts_open, sum(findings) AS open_findings, sum(accepted) AS accepted
+| stats count AS rk_hosts_all, count(eval(findings&gt;0)) AS hosts_open, sum(findings) AS open_findings, sum(accepted) AS accepted
 | appendcols [| inputlookup riskability_openstate_cve_lookup | stats count AS open_cves]
 | appendcols [| inputlookup riskability_openstate_dim_lookup | where dim="severity" | stats sum(findings) AS dim_total]
 | fillnull value=0 hosts_open open_findings accepted open_cves
@@ -619,7 +620,7 @@
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status rk-note">
+        <div class="rk-status rk-note rk-help-note">
           <b>Colour is urgency, not count.</b>
           <span>KEV means on CISA's list of vulnerabilities attackers are already using. EPSS is the
           published likelihood of exploitation. Rows say whether the copy on our system answers the
@@ -646,7 +647,7 @@
         <option name="height">300</option>
       </viz>
       <html>
-        <div class="rk-status rk-note">
+        <div class="rk-status rk-note rk-help-note">
           <b>Slices add up to the open findings figure above, accepted risks excluded.</b>
           <span>Unrated means the feed carried no severity for it, which is not the same as low.</span>
         </div>
@@ -683,7 +684,7 @@
         <option name="height">260</option>
       </viz>
       <html>
-        <div class="rk-status rk-note">
+        <div class="rk-status rk-note rk-help-note">
           <b>Weeks start on Monday. Only a green bar, mitigated, is evidence of a fix.</b>
           <span>Open is first seen that week and still open; mitigated is a version change observed
           at the same path; removed and unknown stopped being reported without that evidence. Bars
@@ -717,7 +718,7 @@
         <option name="dataOverlayMode">none</option>
       </table>
       <html>
-        <div class="rk-status rk-note">
+        <div class="rk-status rk-note rk-help-note">
           <b>The same known-exploited vulnerabilities as Fleet overview's table, ordered by how many systems carry them.</b>
           <span>$kev_overdue$ of the $kev_cves$ listed are past the fix-by date the US government set
           for its own agencies. What it is is the shortest advisory description the roll-up already
@@ -746,7 +747,7 @@
   <row id="rk_exec_note">
     <panel>
       <html>
-        <div class="rk-status rk-warn">
+        <div class="rk-status rk-warn rk-help-note">
           <b>How to read this page.</b>
           <span>Accepted risks are excluded from every count except their own tile; no open findings
           plus many accepted ones is not a clean fleet. A zero is no data until the banners above are

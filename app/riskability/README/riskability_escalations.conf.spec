@@ -123,11 +123,8 @@ bump = 1
 # because a finding matched by three rules is not three times worse, it is one
 # finding somebody has three reasons to look at.
 enabled = <boolean>
-# Whether the rule runs. Every rule in default/ ships with enabled = 0 and
-# that is not caution, it is the app's posture: nothing changes a risk number
-# without a person deciding it should. A rule arriving switched on with an
-# upgrade is an ordering change the site did not ask for, on a Tuesday, with
-# no ticket and nothing to point at.
+# Only observed_route_the_binding_cannot_see is enabled by default.
+# Other rules require administrator activation.
 #
 # Switch on one rule at a time and look at what moved. A rule that escalates a
 # large share of the queue is not an escalation, it is a rescoring, and the

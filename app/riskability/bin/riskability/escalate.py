@@ -196,26 +196,10 @@ FIELD_ALLOWLIST = {
     # here is silence about the world rather than evidence of safety.
     "rk_esc_route_evidence": {
         "type": STRING,
-        "status": UNPRODUCED,
-        "values": ("confirmed observed", "historically observed",
-                   "unknown", "not observed"),
-        "note": 'Graded evidence that traffic to this finding\'s host and port was '
-                'PERMITTED and OBSERVED at an enforcement point that logs. Never a '
-                'statement of reachability, and "unknown" is the default rather than '
-                'a negative.',
-        "source": "NOT ASSIGNED: the ledger now exists. Riskability - assess observed "
-                  "permitted traffic writes this exact grade per host and port into "
-                  "riskability_netevidence, under the identity guard. What is missing "
-                  "is the last join, and it is missing on purpose, because it is not "
-                  "mechanical: the ledger is keyed by PORT and a finding is keyed by "
-                  "PACKAGE, and one finding can sit behind several ports whose grades "
-                  "disagree. Reducing them means choosing whether a finding inherits "
-                  "the strongest grade of any of its ports, which makes one observed "
-                  "flow speak for all of them, or the weakest, which lets one silent "
-                  "port mute a confirmed one. That choice moves priorities, so it is "
-                  "a decision to take deliberately rather than a wire to solder. Until "
-                  "it is taken the field reads null on every row and the validator "
-                  "refuses any rule that names it",
+        "status": PRODUCED,
+        "values": ("confirmed observed", "historically observed", "unknown", "not observed"),
+        "note": "Fresh permitted traffic to the attributed service. No application response is implied.",
+        "source": "riskability_service_confirmation checks service, version, address ownership, port and protocol.",
     },
 }
 

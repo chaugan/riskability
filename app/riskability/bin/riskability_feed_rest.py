@@ -32,6 +32,7 @@ import re
 import sys
 import time
 import traceback
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
 
@@ -101,14 +102,10 @@ def _is_clustered(service) -> bool:
     Only used to word an error message, so an unreachable endpoint or an older
     Splunk must not raise: not knowing is the same as not clustered here.
     """
-    try:
-        conf = service.confs["server"]["shclustering"]
-        return (conf.content.get("disabled") or "1").strip() not in ("1", "true")
-    except Exception:
-        return False
+    return importer.is_clustered(service)
 
 
-def _safe_incoming_path(filename: str) -> str:
+def _safe_incoming_path(filename: str, incoming_dir: str = "") -> str:
     """Resolve a client-supplied name inside the incoming directory, or fail.
 
     ``os.path.basename`` alone is not enough on its own to reason about; the
@@ -138,9 +135,10 @@ def _safe_incoming_path(filename: str) -> str:
         raise ValueError(
             "filename must be a .tar.gz bundle, or a source file ending in "
             ".json, .csv, .csv.gz or .zip")
-    os.makedirs(INCOMING_DIR, exist_ok=True)
-    full = os.path.realpath(os.path.join(INCOMING_DIR, name))
-    root = os.path.realpath(INCOMING_DIR)
+    inc_dir = incoming_dir or INCOMING_DIR
+    os.makedirs(inc_dir, exist_ok=True)
+    full = os.path.realpath(os.path.join(inc_dir, name))
+    root = os.path.realpath(inc_dir)
     if not (full == root or full.startswith(root + os.sep)):
         raise ValueError("filename resolves outside the incoming directory")
     return full
@@ -227,13 +225,17 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
             ],
         })
 
+    def _incoming_dir(self) -> str:
+        return getattr(self, "incoming_dir", None) or INCOMING_DIR
+
     def _list_incoming(self):
-        os.makedirs(INCOMING_DIR, exist_ok=True)
+        inc_dir = self._incoming_dir()
+        os.makedirs(inc_dir, exist_ok=True)
         out = []
-        for name in sorted(os.listdir(INCOMING_DIR)):
+        for name in sorted(os.listdir(inc_dir)):
             if not name.endswith(".tar.gz"):
                 continue
-            full = os.path.join(INCOMING_DIR, name)
+            full = os.path.join(inc_dir, name)
             if not os.path.isfile(full):
                 continue
             entry = {"filename": name, "size_bytes": os.path.getsize(full)}
@@ -293,13 +295,15 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
             "feed": state,
             "status": status,
             "incoming": self._list_incoming(),
-            "incoming_dir": INCOMING_DIR,
+            "incoming_dir": self._incoming_dir(),
             "schema": feedlib.SCHEMA_VERSION,
             "indexes": _index_names(service),
         }
         # Only verify when nothing is mid-flight: during an import the counts
         # legitimately disagree, and counting millions of rows is not free.
-        if not status or status.get("state") in ("done", "failed", None):
+        active_lease = importer.lease_active(importer.read_lease(service.kvstore))
+        if (not active_lease
+                and (not status or status.get("state") in ("done", "failed", None))):
             try:
                 payload["verify"] = importer.verify(service.kvstore)
             except Exception as exc:
@@ -395,18 +399,19 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
             name = (body.get(key) or "").strip()
             if not name:
                 continue
-            staged = _safe_incoming_path(name)
+            staged = _safe_incoming_path(name, self._incoming_dir())
             if not os.path.isfile(staged):
                 raise ValueError(
                     "%s names %s, which is not in the incoming directory. "
                     "Upload it first." % (key, name))
-            source_files[key] = staged
+            source_files[key] = os.path.basename(staged)
 
         if not (ecosystems or nvd or mitre or kev or epss or cve_list
                 or windows_updates or lifecycle or source_files):
             raise ValueError("select at least one source to fetch")
 
-        self._queue(service, {
+        owner = importer.member_id(service)
+        job_id = self._queue(service, {
             "action": "fetch",
             "ecosystems": ecosystems,
             "nvd": nvd,
@@ -420,13 +425,15 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
             "cve_list_file": source_files.get("cve_list_file", ""),
             "lifecycle_file": source_files.get("lifecycle_file", ""),
             "windows_updates": windows_updates,
+            "owner": owner,
             "requested_by": user,
             "requested_at": int(time.time()),
             "state": "pending",
         })
         importer._write_status(service.kvstore, state="queued",
+                               job_id=job_id, owner=owner,
                                message="waiting for the feed worker to start the download")
-        return _reply(202, {"ok": True, "queued": True})
+        return _reply(202, {"ok": True, "queued": True, "job_id": job_id})
 
     def _upload(self, request, body):
         """Append one chunk of a bundle to its staging file.
@@ -439,7 +446,7 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
         A single-shot upload is just the case where offset is 0 and final is
         true, which is what an older client sends, so both still work.
         """
-        path = _safe_incoming_path(body.get("filename", ""))
+        path = _safe_incoming_path(body.get("filename", ""), self._incoming_dir())
         data_b64 = body.get("data") or ""
         # Base64 inflates by 4/3; check before decoding so an oversized chunk is
         # refused rather than materialised.
@@ -495,9 +502,10 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
         # has a manifest to read: a source file fetched by hand is whatever its
         # publisher serves, and running the bundle check over it deleted it and
         # left the fetch to fail on the source it was meant to supply.
+        manifest = None
         if is_bundle:
             try:
-                feedlib.read_manifest(tmp)
+                manifest = feedlib.read_manifest(tmp)
             except Exception:
                 os.unlink(tmp)
                 raise
@@ -514,8 +522,22 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
                     "only a .tar.gz bundle can be imported. A source file is "
                     "used by the next fetch rather than imported on its own.")
             service = self._service(request)
+            if manifest is None:
+                manifest = feedlib.read_manifest(path)
+            user = request.get("session", {}).get("user") or ""
+            owner = importer.member_id(service)
             try:
                 self._refuse_if_busy(service)
+                job_id = self._queue(service, {
+                    "action": "import",
+                    "filename": os.path.basename(path),
+                    "bundle_id": manifest.get("bundle_id") or "",
+                    "file_size": written,
+                    "owner": owner,
+                    "requested_by": user,
+                    "requested_at": int(time.time()),
+                    "state": "pending",
+                })
             except Exception as exc:
                 # The bundle is staged and valid; only the import could not
                 # start. Reporting this as a failed upload would be a lie, and
@@ -525,22 +547,14 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
                     "size_bytes": written, "final": True, "queued": False,
                     "message": f"uploaded, but the import did not start: {exc}",
                 })
-            feedlib.read_manifest(path)
-            user = request.get("session", {}).get("user") or ""
-            self._queue(service, {
-                "action": "import",
-                "filename": os.path.basename(path),
-                "requested_by": user,
-                "requested_at": int(time.time()),
-                "state": "pending",
-            })
             importer._write_status(service.kvstore, state="queued",
+                                   job_id=job_id, owner=owner,
                                    message="waiting for the feed worker",
                                    bundle_version=os.path.basename(path),
                                    filename=os.path.basename(path))
             return _reply(202, {"ok": True, "filename": os.path.basename(path),
                                 "size_bytes": written, "final": True,
-                                "queued": True})
+                                "queued": True, "job_id": job_id})
 
         return _reply(200, {"ok": True, "filename": os.path.basename(path),
                             "size_bytes": written, "final": True})
@@ -555,7 +569,7 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
         riskability_feedworker modular input does the work instead; splunkd
         keeps that alive.
         """
-        path = _safe_incoming_path(body.get("filename", ""))
+        path = _safe_incoming_path(body.get("filename", ""), self._incoming_dir())
         service = self._service(request)
         if not os.path.isfile(path):
             # On a search head cluster this is almost never a missing file. The
@@ -578,21 +592,27 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
 
         # Validate in the request, so a bad bundle is an immediate error to the
         # operator rather than a background failure they must go looking for.
-        feedlib.read_manifest(path)
+        manifest = feedlib.read_manifest(path)
 
-        self._queue(service, {
+        owner = importer.member_id(service)
+        job_id = self._queue(service, {
             "action": "import",
             "filename": os.path.basename(path),
+            "bundle_id": manifest.get("bundle_id") or "",
+            "file_size": os.path.getsize(path),
+            "owner": owner,
             "requested_by": user,
             "requested_at": int(time.time()),
             "state": "pending",
         })
         importer._write_status(service.kvstore, state="queued",
+                               job_id=job_id, owner=owner,
                                message="waiting for the feed worker",
                                bundle_version=os.path.basename(path),
                                filename=os.path.basename(path))
         return _reply(202, {"ok": True, "queued": True,
-                            "filename": os.path.basename(path)})
+                            "filename": os.path.basename(path),
+                            "job_id": job_id})
 
     # -- queueing ----------------------------------------------------------
 
@@ -601,56 +621,216 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
     # 3.3M-row import, so a slow import is never mistaken for a stalled one.
     STALE_AFTER_SECONDS = 900
 
+    def _read_request(self, kvstore):
+        try:
+            rows = kvstore[importer.STATE_COLLECTION].data.query(
+                query=json.dumps({"_key": importer.REQUEST_KEY}))
+        except Exception:
+            return None
+        return rows[0] if rows else None
+
+    def _delete_stale_request(self, kvstore, req: dict) -> None:
+        """Conditionally remove only the exact stale request observed."""
+        selector = {"_key": importer.REQUEST_KEY}
+        if req.get("job_id"):
+            selector["job_id"] = req["job_id"]
+        else:
+            if req.get("state"):
+                selector["state"] = req["state"]
+            if req.get("requested_at") is not None:
+                selector["requested_at"] = req["requested_at"]
+        try:
+            kvstore[importer.STATE_COLLECTION].data.delete(
+                query=json.dumps(selector))
+        except Exception:
+            pass
+
+    def _reap_abandoned(self, service, *, req, lease, running, reason: str,
+                        now: float) -> None:
+        """Clear a genuinely expired operation under a short recovery lease.
+
+        Serializing reaping through the atomic writer lease prevents a second
+        concurrent REST handler from overwriting a freshly queued job's status
+        with a stale failure message.
+        """
+        kvstore = service.kvstore
+        my_id = importer.member_id(service)
+        try:
+            reap_lease = importer.acquire_lease(
+                kvstore, owner=my_id, job_id="reap", action="reap")
+        except importer.LeaseBusyError as exc:
+            raise ValueError(
+                "a feed operation is already running or queued; wait for it to "
+                "finish before starting another") from exc
+
+        with reap_lease:
+            # Re-read under the lease: if another member already reaped and
+            # queued a fresh job, refuse instead of clobbering it.
+            fresh_req = self._read_request(kvstore)
+            fresh_status = importer.import_status(kvstore) or {}
+            if fresh_req:
+                same_req = (
+                    req is not None
+                    and (
+                        (req.get("job_id") and fresh_req.get("job_id") == req.get("job_id"))
+                        or (not req.get("job_id")
+                            and fresh_req.get("state") == req.get("state")
+                            and fresh_req.get("requested_at") == req.get("requested_at"))
+                    )
+                )
+                if not same_req:
+                    raise ValueError(
+                        "a feed operation is already running or queued; wait for "
+                        "it to finish before starting another")
+            elif req is None and fresh_status.get("state") not in (
+                "queued", "importing", "cleaning", "fetching"
+            ):
+                return
+
+            live_state = importer.current_state(kvstore) or {}
+            live = importer.live_generation(kvstore)
+            dead_job_id = (
+                (fresh_req or req or {}).get("job_id")
+                or (lease or {}).get("job_id")
+                or fresh_status.get("job_id")
+                or ""
+            )
+            target = 0
+            try:
+                target = int(fresh_status.get("generation") or 0)
+            except (TypeError, ValueError):
+                pass
+            already_flipped = (
+                (bool(dead_job_id) and live_state.get("job_id") == dead_job_id)
+                or (target > 0 and live >= target)
+            )
+            if fresh_req:
+                self._delete_stale_request(kvstore, fresh_req)
+            if already_flipped:
+                importer._write_status(
+                    kvstore, lease=reap_lease, state="done", generation=live,
+                    error="", finished_at=int(now),
+                    message="completed; the previous feed's cleanup was "
+                            "interrupted and will finish on the next import")
+            else:
+                importer._write_status(
+                    kvstore, lease=reap_lease, state="failed", error=reason)
+
     def _refuse_if_busy(self, service):
         """Refuse a second concurrent operation -- but not because of a corpse.
 
-        A worker can die without clearing its status: splunkd restarts, the
-        machine reboots, the process is killed. Left alone, the stale row makes
-        the app permanently refuse every future import with "already running",
-        and the only fix is editing the KV Store by hand. So a status that has
-        not been updated for a long time is declared failed and stepped over.
+        Checks the single-writer lease, the queued/running request row, and the
+        status row together. An active lease always blocks new work; an expired
+        lease or stale operation is reaped conditionally so a concurrent live
+        request on another member is never wiped out.
         """
-        running = importer.import_status(service.kvstore) or {}
+        kv = service.kvstore
+        now = time.time()
+        lease = importer.read_lease(kv)
+        if importer.lease_active(lease, now=now):
+            raise ValueError(
+                "a feed operation is already running or queued; wait for it to "
+                "finish before starting another")
+
+        req = self._read_request(kv)
+        running = importer.import_status(kv) or {}
         state = running.get("state")
+
+        if req:
+            req_state = req.get("state")
+            if req_state == "running":
+                if lease and not importer.lease_active(lease, now=now):
+                    self._reap_abandoned(
+                        service, req=req, lease=lease, running=running, now=now,
+                        reason="the previous feed worker lease expired and the "
+                               "operation was assumed dead. The live feed was "
+                               "not affected.")
+                    return
+                try:
+                    ts = int(running.get("updated_at") or req.get("claimed_at") or 0)
+                    age = int(now) - ts
+                except (TypeError, ValueError):
+                    age = 0
+                if age > self.STALE_AFTER_SECONDS:
+                    self._reap_abandoned(
+                        service, req=req, lease=lease, running=running, now=now,
+                        reason=(f"the previous {state or 'running'} operation "
+                                f"stopped reporting {age // 60} minutes ago and "
+                                f"was assumed dead. The live feed was not "
+                                f"affected."))
+                    return
+                raise ValueError(
+                    "a feed operation is already running or queued; wait for "
+                    "it to finish before starting another")
+
+            # Pending request waiting for a worker on the member holding the
+            # archive (or executing the fetch).
+            try:
+                ts = int(req.get("requested_at") or running.get("updated_at") or 0)
+                age = int(now) - ts
+            except (TypeError, ValueError):
+                age = 0
+            if age > self.STALE_AFTER_SECONDS:
+                self._reap_abandoned(
+                    service, req=req, lease=lease, running=running, now=now,
+                    reason=(f"the previous queued operation waited "
+                            f"{age // 60} minutes without starting and was "
+                            f"assumed abandoned. The live feed was not "
+                            f"affected."))
+                return
+            raise ValueError(
+                "a feed operation is already running or queued; wait for it to "
+                "finish before starting another")
+
         if state not in ("queued", "importing", "cleaning", "fetching"):
+            if lease and not importer.lease_active(lease, now=now):
+                importer.evict_expired_lease(kv, lease, now=now)
             return
 
         try:
-            age = int(time.time()) - int(running.get("updated_at") or 0)
+            age = int(now) - int(running.get("updated_at") or 0)
         except (TypeError, ValueError):
             age = 0
+        if lease and not importer.lease_active(lease, now=now):
+            self._reap_abandoned(
+                service, req=None, lease=lease, running=running, now=now,
+                reason="the previous feed worker lease expired and the "
+                       "operation was assumed dead. The live feed was not "
+                       "affected.")
+            return
         if age > self.STALE_AFTER_SECONDS:
-            importer._write_status(
-                service.kvstore, state="failed",
-                error=(f"the previous {state} operation stopped reporting "
-                       f"{age // 60} minutes ago and was assumed dead. The live "
-                       f"feed was not affected."))
-            try:
-                service.kvstore["riskability_feedstate"].data.delete(
-                    json.dumps({"_key": "import_request"}))
-            except Exception:
-                pass
+            self._reap_abandoned(
+                service, req=None, lease=lease, running=running, now=now,
+                reason=(f"the previous {state} operation stopped reporting "
+                        f"{age // 60} minutes ago and was assumed dead. The "
+                        f"live feed was not affected."))
             return
 
         raise ValueError(
             "a feed operation is already running or queued; wait for it to "
             "finish before starting another")
 
-    def _queue(self, service, row):
-        """Record a request for the feed worker to pick up on its next tick.
+    def _queue(self, service, row) -> str:
+        """Atomically record a request for the feed worker to pick up.
 
-        Stamped with this member, because the row replicates across a search
-        head cluster but the staged file it names does not. A worker elsewhere
-        must leave the job alone rather than claim it and fail to find the file.
+        Uses a bare KV Store insert (never delete-then-insert) so two REST
+        requests arriving concurrently on different search head cluster members
+        cannot overwrite each other: only one insert can claim ``import_request``
+        and the loser is refused cleanly.
         """
-        row.setdefault("owner", importer.member_id(service))
-        data = service.kvstore["riskability_feedstate"].data
+        doc = dict(row)
+        job_id = doc.get("job_id") or uuid.uuid4().hex
+        doc["job_id"] = job_id
+        doc.setdefault("owner", importer.member_id(service))
+        doc["_key"] = importer.REQUEST_KEY
+        data = service.kvstore[importer.STATE_COLLECTION].data
         try:
-            data.delete(json.dumps({"_key": "import_request"}))
-        except Exception:
-            pass
-        row["_key"] = "import_request"
-        data.insert(json.dumps(row))
+            data.insert(json.dumps(doc))
+        except Exception as exc:
+            raise ValueError(
+                "a feed operation is already running or queued; wait for it to "
+                "finish before starting another") from exc
+        return job_id
 
     def _mark_configured(self, service):
         """Clear Splunk's first-run setup gate once a feed actually exists.
@@ -669,7 +849,7 @@ class FeedAdminHandler(PersistentServerConnectionApplication):
             pass
 
     def _delete(self, body):
-        path = _safe_incoming_path(body.get("filename", ""))
+        path = _safe_incoming_path(body.get("filename", ""), self._incoming_dir())
         if os.path.isfile(path):
             os.unlink(path)
         return _reply(200, {"ok": True})

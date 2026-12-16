@@ -11,9 +11,8 @@ engine was designed against a failure that was measured rather than imagined.
 
 The engine is deterministic. A rule is a predicate over measured fields plus a
 fixed bump of one tier. It lives in a conf file, it is rejected at validation if
-it names anything the app does not measure, it ships switched off, and a person
-turns it on after being shown exactly which findings it moves. Ordering stays a
-pure function of measurements and an inspected rule set.
+it names anything the app does not measure, and administrators can replay its
+effect before changing the enabled set.
 
 **There is no model integration, and no part of the engine depends on one.** No
 rule may name anything a model wrote, nothing here makes an outbound call, and
@@ -26,15 +25,9 @@ guard of its own, and mutation testing separates a rule that found a path from a
 rule that tells a story. Those are not model safeguards bolted on afterwards.
 They are how a person uses the engine when there is no model anywhere near it.
 
-One limit, stated here rather than left to be discovered. As the app stands, the
-only pipeline that APPLIES a bump is the verdict expansion search, and that
-search ships disabled and stays disabled until an administrator switches AI
-analysis on. So a site with AI off today has the rule language, the shipped
-rules, the validator and the off-instance replay, and nothing that moves a tier.
-Nothing in the engine's design requires that arrangement: closing the gap means
-running the same stage on a path that does not wait for a model, which is a
-scheduled search this app already has four of the shape of. As the tree stands,
-that path is not written, and this document will not claim otherwise.
+Findings computes current priorities with the same scoring and escalation
+macros as AI expansion. AI can stay disabled. Verified permitted service
+traffic is the only rule enabled by default.
 
 ## The gap the engine closes
 
@@ -91,7 +84,7 @@ bump = 1
 enabled = 0
 ```
 
-That is one of the four rules the app ships, and it is the one worth reading
+That is one of the five rules the app ships, and it is the one worth reading
 first because every field it names is measured today. It exists because of a
 join the scorer cannot make. Exposure is keyed on the host and on the FINDING'S
 package, so a flaw in `libssl3t64` is given the reach of `libssl3t64`, which
@@ -144,11 +137,8 @@ combination, which is how a rule set stops being reviewable. A site that raises
 the cap should then watch not how many findings moved but how many moved more
 than once.
 
-**Rules ship `enabled = 0`.** An escalation that arrives switched on is an
-ordering change the site did not ask for: somebody upgrades on a Tuesday and the
-queue is different on Wednesday, with no ticket, no decision and nothing to
-point at. The shipped rules are worked examples with the reasoning attached, not
-defaults.
+**The permitted traffic rule ships enabled.** A site can disable it or
+enable additional measured rules after reviewing the replay report.
 
 `description` carries a requirement that is easy to read as a style note and is
 not one. It has to say what the rule catches AND why the five signals cannot
@@ -160,11 +150,9 @@ somebody made. Writing that half is the check that catches it before it ships.
 
 ## What a rule can name
 
-Ten field names, all carrying the `rk_esc_` prefix. Eight of them are computed
-by one macro, `riskability_escalation_facts`, on the finding before any rule is
-evaluated, and that macro is the only place any of them is computed. Two are
-named by the allowlist and computed by nothing yet, which is a state the engine
-reports rather than hides.
+The allowlist contains eleven `rk_esc_` fields. Nine have producers.
+The confirmed service observation comes from `riskability_service_confirmation`.
+The remaining two fields need additional rollups before rules can use them.
 
 What the macro computes and what the allowlist accepts have to move together,
 and that is why the engine guards at both ends: the allowlist catches a
@@ -183,6 +171,7 @@ cannot work, with no way to tell which.
 | `rk_esc_load_rank` | 3, 2, 1, 0 | yes, hourly, and read by nothing in the prioritisation pipeline |
 | `rk_esc_eol_support` | the five lifecycle values, or `""` | yes, per component |
 | `rk_esc_has_fix` | 1, 0 | yes, from the finding |
+| `rk_esc_route_evidence` | `"confirmed observed"`, `"unknown"` | yes, from a fresh service match |
 | `rk_esc_sole_listener` | 1, 0 | **no** |
 | `rk_esc_root_autorun_writable` | 1, 0 | **no** |
 
@@ -207,7 +196,7 @@ advisory carried no CVSS v3 vector. Absence of a measurement is not a
 measurement of absence, and a rule that reads it as one fires hardest on exactly
 the components about which least is known.
 
-**Two of the ten are not available to a rule today, and the document says so
+**Two of the eleven are not available to a rule today, and the document says so
 rather than implying otherwise.** The validator marks both unproduced and
 refuses any rule naming one. `rk_esc_sole_listener` needs a fleet-wide rollup
 grouped by port, and nothing in the app groups exposure by port: it would first
@@ -233,11 +222,11 @@ changes.
 
 ## What ships
 
-Four rules, all `enabled = 0`, each with its reasoning written above it in the
-file.
+The default rule file contains five rules.
 
 | rule | fires when | can fire today |
 |---|---|---|
+| `observed_route_the_binding_cannot_see` | a permitted flow matches a specific or wildcard host listener with verified ownership | yes, enabled by default |
 | `listener_loads_the_library` | a listening process loads the library and the library's own package is not scored as exposed | yes |
 | `no_supported_release_no_fix` | the component's vendor has no supported release left and no fixed version is known | yes |
 | `sole_listener_availability` | an availability-affecting flaw in the only process answering a port nothing else in the fleet answers | no, refused as unproduced until a fleet-wide rollup by port exists |
@@ -298,7 +287,7 @@ version adds a capability nobody thought to forbid, and that nobody finds an
 encoding of one that is already there. Worse than the size of that bet is its
 direction: a blocklist fails OPEN, because anything unanticipated passes. A
 blocklist is a list of the attacks somebody happened to think of. An allowlist
-fails closed, and it bets only on what a rule needs, which is ten field names,
+fails closed, and it bets only on what a rule needs, which is eleven field names,
 some numbers, some strings, seven comparisons and three connectives. A grammar
 that small can be read in one sitting and argued about, which is what makes it
 reviewable at all.
@@ -508,8 +497,7 @@ The guard has two halves, and only one of them is a mechanism.
 tier, capped in the compiled SPL by construction rather than by arithmetic; the
 ceiling is P1, so no rule set of any size can put a locally authored predicate at
 the top of the queue; a rule that would raise a finding past that ceiling is a
-no-op on it rather than a partial success; and every rule ships off, so a set
-grows only by decisions somebody made one at a time. Together those mean the
+no-op. Together those mean the
 worst a badly chosen rule set can do is what the best-argued single rule in it
 would have done.
 

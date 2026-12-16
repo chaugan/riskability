@@ -23,17 +23,15 @@
     <panel>
       <html>
         <div class="rk-card">
-          <h3>One thing to do: import a vulnerability feed</h3>
+          <h3>Import your first vulnerability feed</h3>
           <p>
-            Riskability has no route to the internet and does not want one. The
-            vulnerability data is a bundle you build on a connected machine and carry
-            across. Until one is imported the app can assess nothing, and every count
-            it shows is zero for that reason rather than because the fleet is clean.
+            For an offline installation, build a bundle on a connected machine and
+            transfer it here. A missing feed leaves inventory unassessed.
           </p>
           <p>
-            Import one below and this setup page is done with. Everything else is
-            optional and configured later, under the <b>Administration</b> menu:
-            AI analysis, escalation rules and the firewall data source all ship off.
+            After the import, use <b>Administration</b> to connect inventory and
+            review optional settings. AI analysis starts disabled. The enabled
+            traffic rule needs a configured firewall source and a verified service match.
           </p>
           <p class="rk-dim">
             This needs an administrator. The controls below write through Splunk's
@@ -44,7 +42,7 @@
         </div>
 
         <div id="riskability-admin">
-          <div class="rk-loading">Loading feed state&#8230;</div>
+          <div class="rk-loading" role="status" aria-live="polite">Loading feed state&#8230;</div>
         </div>
 
         <div class="rk-help">

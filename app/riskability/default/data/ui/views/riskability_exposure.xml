@@ -22,13 +22,10 @@
       <choice value="*">Any host</choice>
       <default>*</default>
       <initialValue>*</initialValue>
-      <!-- Joined with ' OR hostname=' rather than a comma. A comma-delimited
-           token turns a two-host call into a three-argument macro, because
-           Splunk splits macro arguments on commas and does not care that they
-           came from one token. -->
-      <delimiter> OR hostname=</delimiter>
-      <valuePrefix>"</valuePrefix>
-      <valueSuffix>"</valueSuffix>
+      <!-- Delimited by || and passed through |s into split(), so
+           selected hostnames are always handled as data values rather than raw
+           SPL fragments. -->
+      <delimiter>||</delimiter>
       <fieldForLabel>hostname</fieldForLabel>
       <fieldForValue>hostname</fieldForValue>
       <search>
@@ -59,8 +56,9 @@
        for one number would be careless. -->
   <search id="rk_exposed_hosts">
     <query>| `riskability_reachability_for("*", $conf_tok|s$)`
-| search (hostname=$host_tok$)
-| search $reach_filter$ $exploit_filter$
+| eval rk_hosts_raw = trim($host_tok|s$), rk_hosts_sel = split(rk_hosts_raw, "||")
+| where rk_hosts_raw == "" OR rk_hosts_sel == "*" OR rk_hosts_sel == hostname
+| search reach_class=$reach_tok|s$ exploit_class=$exploit_tok|s$
 | eval rk_reach = if(reach_rank &gt;= 2, 1, 0), rk_local = if(reach_rank == 1, 1, 0),
        rk_unknown = if(reach_rank &lt; 0, 1, 0),
        rk_kev_reach = if(reach_rank &gt;= 2 AND is_kev == 1, 1, 0)
@@ -99,23 +97,20 @@
        Each filter needs an "everything" value because a search token cannot be
        conditional: the panels below are malformed until the token exists. -->
   <init>
-    <set token="reach_filter">reach_class=*</set>
-    <set token="exploit_filter">exploit_class=*</set>
-    <set token="node_filter">rk_nodes=*</set>
-    <set token="host_focus_filter">hostname=*</set>
-    <set token="load_filter">load_class=*</set>
-    <!-- Which hosts the chain draws, independent of the page filter. A row
-         click points the chain at one machine without collapsing the ranked
-         list that the click came from - narrowing the page instead would leave
-         a list of one, with no way back to the others. -->
-    <set token="chain_filter">hostname=*</set>
+    <set token="reach_tok">*</set>
+    <set token="exploit_tok">*</set>
+    <set token="node_val_tok">*</set>
+    <set token="node_kind_tok">*</set>
+    <set token="host_focus_tok">*</set>
+    <set token="load_tok">*</set>
+    <set token="chain_host_tok">*</set>
     <set token="drill_note"></set>
   </init>
 
   <row>
     <panel>
       <html>
-        <div class="rk-status rk-warn" style="margin:0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:0">
           <b>Reachability re-orders work. It does not remove any.</b>
           <span>
             Every finding here is still a real vulnerability. This page adds what EPSS and the
@@ -143,7 +138,8 @@
       <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_reachability_for("*", $conf_tok|s$)`
-| search (hostname=$host_tok$)
+| eval rk_hosts_raw = trim($host_tok|s$), rk_hosts_sel = split(rk_hosts_raw, "||")
+| where rk_hosts_raw == "" OR rk_hosts_sel == "*" OR rk_hosts_sel == hostname
 | stats count AS findings BY exploit_class, reach_class, tier
 | fields exploit_class, reach_class, findings, tier</query>
         </search>
@@ -151,18 +147,15 @@
         <option name="riskability.riskability_chart.valueLabel">findings</option>
         <option name="riskability.riskability_chart.emptyText">Nothing to place. Either no open findings match this host filter, or the exposure snapshot has not run yet - see the assessment coverage panel below.</option>
         <option name="height">460</option>
-        <!-- The chart reports a click under the SEARCH's field names, not under
-             the contract's slot names, so these are $row.reach_class$ and
-             $row.exploit_class$ rather than $row.y$ and $row.x$. -->
         <drilldown>
-          <set token="reach_filter">reach_class="$row.reach_class$"</set>
-          <set token="exploit_filter">exploit_class="$row.exploit_class$"</set>
+          <set token="reach_tok">$row.reach_class$</set>
+          <set token="exploit_tok">$row.exploit_class$</set>
           <set token="drill_note">$row.reach_class$, $row.exploit_class$</set>
           <set token="any_filter">1</set>
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Colour is priority, not volume.</b>
           <span>
             Two known-exploited findings on a wildcard port make the darkest cell; sixteen
@@ -191,14 +184,14 @@
         <option name="riskability.riskability_grid.emptyText">No host has an open finding at this filter.</option>
         <option name="height">460</option>
         <drilldown>
-          <set token="chain_filter">hostname="$row.Host$"</set>
-          <set token="host_focus_filter">hostname="$row.Host$"</set>
+          <set token="chain_host_tok">$row.Host$</set>
+          <set token="host_focus_tok">$row.Host$</set>
           <set token="drill_note">host $row.Host$</set>
           <set token="any_filter">1</set>
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Showing $shown_hosts$ of $fleet_hosts$ hosts with findings, worst first.</b>
           <span>
             The matrix above is fleet-wide and holds thirty cells whatever the input. This list
@@ -249,9 +242,10 @@
       <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_reachability_for("*", $conf_tok|s$)`
-| search (hostname=$host_tok$)
-| search $chain_filter$
-| search $reach_filter$ $exploit_filter$
+| eval rk_hosts_raw = trim($host_tok|s$), rk_hosts_sel = split(rk_hosts_raw, "||")
+| where rk_hosts_raw == "" OR rk_hosts_sel == "*" OR rk_hosts_sel == hostname
+| search hostname=$chain_host_tok|s$
+| search reach_class=$reach_tok|s$ exploit_class=$exploit_tok|s$
 | where reach_rank &gt;= 1 AND isnotnull(chain_text) AND chain_text != ""
 | eventstats dc(cve_id) AS rk_host_cves BY hostname
 | sort 200000 - rk_host_cves, hostname
@@ -281,7 +275,7 @@
 | appendpipe
     [ stats max(rk_hidden) AS n BY source, source_kind
     | where n &gt; 0
-    | eval target = n . " more in " . source, target_kind = "cve", cves = n ]
+    | eval target = n . " more in " . source, target_kind = "cve-group", cves = n ]
 | sort 5000 - cves
 | head 160
 | fields source, source_kind, target, target_kind, cves</query>
@@ -292,13 +286,14 @@
         <option name="riskability.riskability_chart.emptyText">No chain to draw. Three causes look identical here: these hosts may have nothing behind a listening port; the selected matrix cell may be an unreachable row, which by definition has no route, so the empty panel is the answer; or these hosts may have none of the findings in that cell, in which case the ranked list above says which hosts do. Check the assessment coverage panel below to confirm their ports were measured at all.</option>
         <option name="height">620</option>
         <drilldown>
-          <set token="node_filter">rk_nodes="$row.node$"</set>
+          <set token="node_val_tok">$row.node$</set>
+          <set token="node_kind_tok">$row.node_kind$</set>
           <set token="drill_note">$row.node_kind$ $row.node$</set>
           <set token="any_filter">1</set>
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>The chain draws at most three hosts at once.</b>
           <span>
             A chain is a route through one machine; across a fleet it would merge every copy of
@@ -349,7 +344,8 @@
       <viz type="riskability.riskability_grid">
         <search>
           <query>| `riskability_hosts_seen`
-| search (hostname=$host_tok$)
+| eval rk_hosts_raw = trim($host_tok|s$), rk_hosts_sel = split(rk_hosts_raw, "||")
+| where rk_hosts_raw == "" OR rk_hosts_sel == "*" OR rk_hosts_sel == hostname
 | lookup riskability_exposure_hoststate_lookup hostname OUTPUT listeners, wildcard_listeners,
     unattributed_listeners, os_listeners, packages_behind_ports, containers, assessed_at
 | eval status = if(isnull(assessed_at), "never reported a listening port", "assessed")
@@ -373,7 +369,7 @@
         <option name="height">400</option>
       </viz>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>A host that never reported ports is not a host with no ports.</b>
           <span>
             Older collectors report inventory but no exposure. Their findings land in the
@@ -394,12 +390,13 @@
       <title>Which open findings are on a library something actually loads</title>
       <viz type="riskability.riskability_chart">
         <search>
-          <query>| `riskability_open_findings`
-  | search (hostname=$host_tok$)
+          <query>| `riskability_open_findings_hc("*", $conf_tok|s$)`
+  | eval rk_hosts_raw = trim($host_tok|s$), rk_hosts_sel = split(rk_hosts_raw, "||")
+  | where rk_hosts_raw == "" OR rk_hosts_sel == "*" OR rk_hosts_sel == hostname
   | `riskability_load_evidence`
   | eval pressure = case(
       isnotnull(kev_added) AND kev_added != "", "known exploited",
-      isnotnull(epss) AND epss &gt;= 0.1, "high EPSS",
+      isnotnull(epss) AND tonumber(epss) &gt;= 0.1, "high EPSS",
       1=1, "neither")
   | stats count AS value BY load_class, load_rank, pressure
   | sort - load_rank
@@ -410,13 +407,13 @@
         <option name="riskability.riskability_chart.emptyText">No open findings yet.</option>
         <option name="height">300</option>
         <drilldown>
-          <set token="load_filter">load_class="$row.category$"</set>
+          <set token="load_tok">$row.category$</set>
           <set token="drill_note">$row.category$</set>
           <set token="any_filter">1</set>
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>Read the bottom two bars before the top one.</b>
           <span>
             <b>Not assessed</b> is not a small bar to be pleased about: it counts findings on
@@ -437,20 +434,37 @@
       <title>Open findings on a library a listening process loads</title>
       <viz type="riskability.riskability_grid">
         <search>
-          <query>| `riskability_open_findings`
-  | search (hostname=$host_tok$)
+          <!-- Honours the page's Match confidence selector, aliases stored
+               last_version to installed_version, and resolves CVSS from the
+               advisory lookup using the conservative rule (highest numeric
+               published CVSS across advisories for the CVE; "not scored" when
+               absent). -->
+          <query>| `riskability_open_findings_hc("*", $conf_tok|s$)`
+  | eval rk_hosts_raw = trim($host_tok|s$), rk_hosts_sel = split(rk_hosts_raw, "||")
+  | where rk_hosts_raw == "" OR rk_hosts_sel == "*" OR rk_hosts_sel == hostname
   | `riskability_load_evidence`
   | where loaded_listening = 1
+  | eval installed_version = coalesce(last_version, current_version, "version unavailable")
+  | eval cve_display = if(isnull(cve_id) OR trim(cve_id)="", "identifier unavailable", cve_id)
+  | lookup riskability_advisory_lookup cve_id OUTPUT cvss_score AS rk_cvss_raw
+  | eval rk_cvss_nums = mvfilter(isnotnull(rk_cvss_raw) AND match(tostring(rk_cvss_raw), "^\d+(\.\d+)?$"))
+  | eval rk_cvss_pad = mvmap(rk_cvss_nums, printf("%04.1f", tonumber(rk_cvss_nums)))
+  | eval rk_cvss_top = coalesce(mvindex(mvsort(rk_cvss_pad), -1), rk_cvss_pad)
+  | eval rk_cvss_num = if(isnotnull(rk_cvss_top) AND rk_cvss_top != "", tonumber(rk_cvss_top), null())
+  | eval rk_cvss_sort = coalesce(rk_cvss_num, -1)
+  | eval cvss_display = if(isnull(rk_cvss_num), "not scored", tostring(round(rk_cvss_num, 1)))
   | eval sev = coalesce(severity, "not stated")
   | eval kev = if(isnotnull(kev_added) AND kev_added != "", "yes", "")
-  | eval epss_pc = if(isnotnull(epss), round(epss * 100, 1), null())
-  | sort 500 - kev, - epss, - cvss_score
-  | table hostname, package, installed_version, cve_id, sev, cvss_score, epss_pc, kev,
-          loaders, loader_count
+  | eval rk_kev_sort = if(kev == "yes", 1, 0)
+  | eval epss_pc = if(isnotnull(epss) AND epss != "", round(tonumber(epss) * 100, 1), null())
+  | eval rk_epss_sort = coalesce(epss_pc, -1)
+  | sort 500 - rk_kev_sort, - rk_epss_sort, - rk_cvss_sort
+  | table hostname, package, installed_version, cve_display, sev, cvss_display, epss_pc, kev,
+          confidence, loaders, loader_count
   | rename hostname AS "Host", package AS "Package", installed_version AS "Installed",
-           cve_id AS "CVE", sev AS "Severity", cvss_score AS "CVSS",
+           cve_display AS "CVE", sev AS "Severity", cvss_display AS "CVSS",
            epss_pc AS "EPSS %", kev AS "Known exploited",
-           loaders AS "Loaded by", loader_count AS "Loaders"</query>
+           confidence AS "Confidence", loaders AS "Loaded by", loader_count AS "Loaders"</query>
         </search>
         <!-- The CVE column is a link into the encyclopaedia, which is the only
              place a row here leads, so a whole-row click has nowhere better to
@@ -460,7 +474,7 @@
         <option name="height">460</option>
       </viz>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>Loading a library is not proof the vulnerable code runs.</b>
           <span>
             swinv reads each binary's <code>DT_NEEDED</code> table without executing
@@ -469,7 +483,9 @@
             table. Read it as a reason to look first, not as a verdict. The reverse is
             weaker still: a library arriving through <code>dlopen</code>, which is how
             nginx modules, Python extensions, PAM and NSS load, is invisible here, so an
-            absent row is not evidence the library is unused.
+            absent row is not evidence the library is unused. Where several advisories carry
+            a CVSS score for one CVE, the highest published score is shown; rows without a
+            published score read <b>not scored</b>.
           </span>
         </div>
       </html>
@@ -482,7 +498,8 @@
       <viz type="riskability.riskability_grid">
         <search>
           <query>| `riskability_hosts_seen`
-  | search (hostname=$host_tok$)
+  | eval rk_hosts_raw = trim($host_tok|s$), rk_hosts_sel = split(rk_hosts_raw, "||")
+  | where rk_hosts_raw == "" OR rk_hosts_sel == "*" OR rk_hosts_sel == hostname
   | lookup riskability_links_hoststate_lookup hostname
       OUTPUT link_rows, linked_packages, listening_loaders, unowned_libraries, assessed_at
   | eval status = if(isnull(assessed_at), "no link data from this host", "assessed")
@@ -503,7 +520,7 @@
         <option name="height">400</option>
       </viz>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>A host with no link data is not a host that loads nothing.</b>
           <span>
             Link records are read from ELF binaries, so a Windows host has none and neither
@@ -528,18 +545,19 @@
       <viz type="riskability.riskability_grid">
         <search>
           <query>| `riskability_container_findings_for("*")`
-| search (hostname=$host_tok$)
+| eval rk_hosts_raw = trim($host_tok|s$), rk_hosts_sel = split(rk_hosts_raw, "||")
+| where rk_hosts_raw == "" OR rk_hosts_sel == "*" OR rk_hosts_sel == hostname
 | stats dc(cve_id) AS cves, count AS findings, dc(package) AS packages,
         max(epss) AS peak_epss, sum(if(isnotnull(kev_added) AND kev_added!="", 1, 0)) AS kev
         BY hostname, container_label, image_label, state, published, ctr_tier
-| eval peak_epss = round(peak_epss, 4)
+| eval peak_epss_pct = if(isnotnull(peak_epss), round(tonumber(peak_epss) * 100, 1), null())
 | sort 5000 ctr_tier, - kev, - cves
 | table ctr_tier, hostname, container_label, image_label, state, published, cves, kev,
-        packages, peak_epss
+        packages, peak_epss_pct
 | rename ctr_tier AS "Priority", hostname AS "Host", container_label AS "Container",
          image_label AS "Image", state AS "State", published AS "Ports",
          cves AS "CVEs", kev AS "Known-exploited", packages AS "Packages",
-         peak_epss AS "Peak EPSS"</query>
+         peak_epss_pct AS "Peak EPSS %"</query>
         </search>
         <option name="riskability.riskability_grid.drilldown">all</option>
         <option name="riskability.riskability_grid.emptyText">No open finding is scoped to a container. Either no containers were reported, or their images carry no matched vulnerability.</option>
@@ -558,7 +576,7 @@
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Stopped containers are still listed.</b>
           <span>
             A stopped container is one <code>docker start</code> away from running, and its
@@ -590,14 +608,16 @@
           <query>| `riskability_container_findings_for($ctr_host_tok|s$)`
 | search container_label=$ctr_tok|s$
 | eval kev = if(isnotnull(kev_added) AND kev_added!="", "yes", "")
-| eval epss = round(epss, 4)
-| table cve_id, package, last_version, fixed_version, severity, kev, epss, image_label,
-        state, published
-| sort 5000 - epss
+| eval epss_pct = if(isnotnull(epss) AND epss!="", round(tonumber(epss) * 100, 1), null())
+| eval rk_epss_sort = coalesce(epss_pct, -1)
+| eval cve_display = if(isnull(cve_id) OR trim(cve_id)="", "identifier unavailable", cve_id)
+| sort 5000 - rk_epss_sort
 | head 2000
-| rename cve_id AS "CVE", package AS "Package", last_version AS "Installed",
+| table cve_display, package, last_version, fixed_version, severity, kev, epss_pct, image_label,
+        state, published
+| rename cve_display AS "CVE", package AS "Package", last_version AS "Installed",
          fixed_version AS "Fixed in", severity AS "Severity", kev AS "Known-exploited",
-         epss AS "EPSS", image_label AS "Image", state AS "State", published AS "Ports"</query>
+         epss_pct AS "EPSS %", image_label AS "Image", state AS "State", published AS "Ports"</query>
         </search>
         <option name="riskability.riskability_grid.filterNote">container $ctr_tok$</option>
         <option name="riskability.riskability_grid.drilldown">disabled</option>
@@ -605,7 +625,7 @@
         <option name="height">420</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>These findings are the image's, not the host's.</b>
           <span>
             Opened by clicking a container above. <b>Close this panel</b> resets the page
@@ -626,36 +646,61 @@
       <title>The findings behind this - $drill_note$</title>
       <viz type="riskability.riskability_grid">
         <search>
+          <!-- Parses chain-graph selections into stable identity and host scope:
+               grouped "N more in <package>" nodes filter to that package;
+               multi-host suffixed nodes ("<name> @<host>") filter BOTH host and
+               raw edge/listener/container identity rather than matching display text. -->
           <query>| `riskability_reachability_for("*", $conf_tok|s$)`
-| search (hostname=$host_tok$)
-| search $reach_filter$ $exploit_filter$ $host_focus_filter$
-| eval rk_nodes = mvappend(package, cve_id, split(coalesce(ports_text, ""), ", "),
-        split(coalesce(listener_text, ""), ", "), split(coalesce(container_text, ""), ", "))
-| search $node_filter$
+| eval rk_hosts_raw = trim($host_tok|s$), rk_hosts_sel = split(rk_hosts_raw, "||")
+| where rk_hosts_raw == "" OR rk_hosts_sel == "*" OR rk_hosts_sel == hostname
+| search reach_class=$reach_tok|s$ exploit_class=$exploit_tok|s$ hostname=$host_focus_tok|s$
+| eval rk_sel_node = trim($node_val_tok|s$), rk_sel_kind = trim($node_kind_tok|s$)
+| eval rk_is_group = if(rk_sel_kind == "cve-group" OR match(rk_sel_node, "^\d+ more in .+$"), 1, 0)
+| eval rk_grp_pkg = if(rk_is_group == 1, replace(rk_sel_node, "^\d+ more in ", ""), null())
+| rex field=rk_sel_node "^(?&lt;rk_id_raw&gt;.+?) @(?&lt;rk_id_host&gt;[^@]+)$"
+| eval rk_id_val = if(isnotnull(rk_id_host) AND rk_sel_kind IN ("edge", "listener", "listener-unknown", "container"), rk_id_raw, rk_sel_node)
+| eval rk_id_host_want = if(isnotnull(rk_id_host) AND rk_sel_kind IN ("edge", "listener", "listener-unknown", "container"), rk_id_host, null())
+| eval rk_ports_mv = split(coalesce(ports_text, ""), ", "),
+       rk_list_mv = split(coalesce(listener_text, ""), ", "),
+       rk_ctr_mv = split(coalesce(container_text, ""), ", ")
+| where rk_sel_node == "*" OR rk_sel_node == "" OR (
+    (isnull(rk_id_host_want) OR hostname == rk_id_host_want) AND case(
+      rk_is_group == 1, package == rk_grp_pkg,
+      rk_sel_kind == "edge", rk_ports_mv == rk_id_val,
+      rk_sel_kind IN ("listener", "listener-unknown"),
+        if(rk_id_val == "unidentified listener",
+           isnull(listener_text) OR trim(listener_text) == "" OR rk_list_mv == "unidentified listener",
+           rk_list_mv == rk_id_val),
+      rk_sel_kind == "container", rk_ctr_mv == rk_id_val,
+      rk_sel_kind == "package", package == rk_id_val,
+      rk_sel_kind IN ("cve", "cve-kev"), cve_id == rk_id_val,
+      1=1, package == rk_id_val OR cve_id == rk_id_val OR rk_ports_mv == rk_id_val OR rk_list_mv == rk_id_val OR rk_ctr_mv == rk_id_val))
 | eval kev = if(isnotnull(kev_added) AND kev_added!="", "yes", "")
-| eval epss = round(epss, 4)
-| eval root = if(scope_id!="", scope_id, "host")
+| eval epss_pct = if(isnotnull(epss) AND epss!="", round(tonumber(epss) * 100, 1), null())
+| eval rk_epss_sort = coalesce(epss_pct, -1)
+| eval root = if(isnull(scope_id) OR scope_id="" OR scope_id="/", "host", scope_id)
+| eval cve_display = if(isnull(cve_id) OR trim(cve_id)="", "identifier unavailable", cve_id)
 | `riskability_load_evidence`
-| search $load_filter$
-| table tier, reach_class, exploit_class, load_class, confidence, cve_id, package, last_version,
-        fixed_version, hostname, root, ports_text, listener_text, listener_path_text,
-        container_text, loaders, kev, epss
-| sort 50000 - epss
+| search load_class=$load_tok|s$
+| sort 50000 - rk_epss_sort
 | head 2000
+| table tier, reach_class, exploit_class, load_class, confidence, cve_display, package, last_version,
+        fixed_version, hostname, root, ports_text, listener_text, listener_path_text,
+        container_text, loaders, kev, epss_pct
 | rename tier AS "Priority", reach_class AS "Reach", exploit_class AS "Exploit likelihood",
-         confidence AS "Confidence", cve_id AS "CVE", package AS "Package", last_version AS "Installed",
+         confidence AS "Confidence", cve_display AS "CVE", package AS "Package", last_version AS "Installed",
          fixed_version AS "Fixed in", hostname AS "Host", root AS "Root",
          ports_text AS "Listening on", listener_text AS "Held by",
          listener_path_text AS "Executable", container_text AS "Container",
-           load_class AS "Library load", loaders AS "Loaded by",
-         kev AS "Known-exploited", epss AS "EPSS"</query>
+         load_class AS "Library load", loaders AS "Loaded by",
+         kev AS "Known-exploited", epss_pct AS "EPSS %"</query>
         </search>
         <option name="riskability.riskability_grid.filterNote">$drill_note$</option>
         <option name="riskability.riskability_grid.drilldown">disabled</option>
         <option name="riskability.riskability_grid.emptyText">Nothing matches the current selection.</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Capped at 2,000 rows, highest EPSS first.</b>
           <span>
             For reading a selection, not for exporting a fleet. Narrow it with the matrix or

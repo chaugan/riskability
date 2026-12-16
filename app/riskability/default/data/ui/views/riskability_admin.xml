@@ -6,15 +6,14 @@
     <panel>
       <html>
         <div id="riskability-admin">
-          <div class="rk-loading">Loading feed state&#8230;</div>
+          <div class="rk-loading" role="status" aria-live="polite">Loading feed state&#8230;</div>
         </div>
 
         <div class="rk-help">
           <h3>How the offline feed works</h3>
           <p>
-            This app makes no outbound network requests: it runs on a search head with no
-            route to the internet. Vulnerability data gets in one way - build a bundle on a
-            connected machine, carry it across, import it here.
+            For offline operation, build a bundle on a connected machine and transfer
+            it here. Online feed checks and downloads contact the selected providers.
           </p>
 
           <h4>1. Build a bundle (on a connected machine)</h4>
@@ -30,69 +29,42 @@ riskability-feed build --out riskability-feed.tar.gz \
             types are going unmatched.
           </p>
           <p>
-            Add <code>--cve-list</code> for the <b>CVE encyclopaedia</b>, which is what gives a
-            vulnerability a description and a product name rather than an id and a score. It is
-            the one source that is off by default here and in the wrappers: roughly 600 MB to
-            download and about 120 MB in the bundle you carry, which is a decision worth making
-            deliberately. Without it the encyclopaedia still works and still describes almost
-            every CVE, from the advisory text; it just cannot name a product for anything CISA
-            has not catalogued.
+            Add <code>--cve-list</code> for additional descriptions and affected
+            product information in the <b>CVE encyclopaedia</b>.
           </p>
 
-          <h4>2. Get it onto this search head</h4>
+          <h4>2. Transfer the bundle</h4>
           <p>
-            Use the staging directory shown above for large files: nothing has to fit in
-            memory. The upload control is capped at 64&#160;MB because a REST upload is held
-            whole in the search head's memory.
+            Upload the file in this page or place it in the displayed staging directory.
+            The browser sends the upload in 8 MiB chunks. On a search head cluster,
+            keep the upload session on the same member.
           </p>
 
-          <h4>3. Import it</h4>
+          <h4>3. Import and verify</h4>
           <p>
-            Import replaces the active feed rather than merging into it, so withdrawn
-            advisories and corrected ranges cannot survive. Searches keep seeing the previous
-            feed until the import finishes.
+            Include every source you want to retain. The new bundle replaces the
+            active feed when the import completes. Check the import status and date.
           </p>
 
-          <h4>Windows estates need one extra source</h4>
+          <h4>Windows inventory</h4>
           <p>
-            Linux packages carry a PURL from the package manager and match against their
-            distribution's own advisories, which makes backport handling possible. Windows has
-            no package manager and no PURL - only a display name and a registry version.
-          </p>
-          <p>
-            Windows fleets therefore need <b>NVD</b> in the bundle, which carries CPE-keyed ranges:
-          </p>
-          <pre>riskability-feed build --out riskability-feed.tar.gz \
-    --nvd 2015-2026 --mitre --kev --epss \
-    --ecosystem Ubuntu --ecosystem npm        # keep your Linux sources too</pre>
-          <p>
-            <b>Every Windows finding is reported at low confidence</b>: the component is tied to
-            an advisory through a CPE generated from a display name (&#8220;7-Zip 24.08
-            (x64)&#8221; &#8594; <code>cpe:2.3:a:igor_pavlov:7-zip:24.08</code>) rather than read
-            a package record. The comparison may be exact while the product identity is a guess:
-            leads to verify, not facts.
-            <b>Installed hotfixes are collected but not yet matched</b>: that needs
-            Microsoft&#8217;s MSRC data to ask whether the KB fixing a CVE is installed, a
-            different mechanism from version ranges and not yet implemented.
+            Include <code>--nvd</code> for CPE version ranges. Verify product identities
+            inferred from display names. Add <code>--windows-updates</code> for Microsoft
+            cumulative build coverage. The build comparison does not establish which
+            individual CVEs an installed hotfix resolves.
           </p>
 
-          <h4>If this search head does have internet access</h4>
+          <h4>Connected installations</h4>
           <p>
-            Use the <b>Fetch directly</b> panel above. It tests upstream reachability first, so
-            an air-gapped instance fails immediately rather than minutes into a download. No
-            outbound request happens unless you press it: nothing is scheduled, nothing runs at
-            install time.
+            Use <b>Check connectivity</b> and <b>Fetch directly</b> for online feeds.
+            Opening this page does not start a connectivity test. Scheduled HTTPS
+            inventory sources and AI endpoints have separate settings.
           </p>
 
-          <h4>A note on redistribution</h4>
+          <h4>Redistribution</h4>
           <p>
-            Feed licences differ: OSV aggregates sources that are individually
-            CC&#8209;BY&#8209;4.0 (GitHub, Red&#160;Hat), CC&#8209;BY&#8209;SA&#8209;4.0
-            (Ubuntu), MIT (AlmaLinux) and BSD (Rocky); CISA KEV is US&#8209;government public
-            domain; EPSS is published by FIRST and expects attribution. Each record keeps its
-            source, so attribution survives into Splunk. Building a bundle for your own
-            organisation is uncontroversial; redistributing one is your decision, which is why
-            nothing ships pre-loaded.
+            Review each source's licence and attribution requirements before
+            sharing a bundle.
           </p>
         </div>
       </html>

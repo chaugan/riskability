@@ -9,16 +9,14 @@ the wrong clock, and nothing in the app could see it.
 
   1. The matcher records the feed generation IN FORCE WHEN IT RAN, and the
      checkpoint stamps that value rather than whatever generation exists when
-     the checkpoint itself runs thirteen minutes later.
+     the checkpoint itself runs later.
   2. The app ships configured, because Splunk's setup gate stood in front of the
      only page that could clear it.
   3. The watchdog notices a host checkpointed against a feed imported after that
      host's last match, which is arithmetically impossible and means the host
      will never be re-matched.
 
-No Splunk here. These are conf-level invariants, so they are checked against the
-shipped files, plus a truth table for the checkpoint's decision so the SPL and
-the intent cannot drift apart silently.
+Checks the actual matcher across protocol chunks and verifies the shipped SPL contracts.
 """
 import os
 import re
@@ -49,78 +47,61 @@ def norm(s):
 
 
 # --------------------------------------------------------------------------
-# The checkpoint's decision, restated. If the SPL below changes shape, this
-# table is what says whether the new shape still means the right thing.
-#
-#   was_dirty  the host needs matching (digest, generation or matcher changed)
-#   matched    a receipt exists from a run newer than the last recorded one
-#   receipt_gen  the generation the receipt says the match ran against;
-#                None for a receipt written before the field existed
-# --------------------------------------------------------------------------
-def checkpoint_feed_gen(was_dirty, matched, receipt_gen, prev_gen, current_gen):
-    if was_dirty and not matched:
-        return prev_gen
-    if was_dirty and matched and receipt_gen is not None:
-        return None if receipt_gen == "none" else receipt_gen
-    return current_gen
+def exercise_chunks():
+    sys.path.insert(0, os.path.join(APP, "bin"))
+    from riskability_match import RiskabilityMatchCommand
 
+    def command(generation):
+        cmd = RiskabilityMatchCommand()
+        cmd.emit_receipts = True
+        cmd._generation = generation
+        cmd.gen_record = lambda **row: row
+        cmd._candidates = lambda wanted: None
+        return cmd
 
-CASES = [
-    # (was_dirty, matched, receipt_gen, prev_gen, current_gen, expected, why)
-    (True, True, "none", None, "1", None,
-     "matched before any feed existed: must NOT be credited with the feed that arrived afterwards"),
-    (True, True, "1", None, "1", "1",
-     "matched against generation 1 and generation 1 is current: record it"),
-    (True, True, "1", "1", "2", "1",
-     "matched against 1 while 2 is now current: record 1, so the host stays dirty for 2"),
-    (True, False, None, "1", "2", "1",
-     "dirty but the matcher never got to it: keep what it had, do not claim progress"),
-    (True, True, None, None, "1", "1",
-     "receipt predates the field: fall back to the old behaviour rather than re-matching the fleet"),
-    (False, False, None, "1", "1", "1",
-     "nothing to do: leave the record alone"),
-]
+    row = dict(hostname="a", name="demo", type="npm", version="1", digest="D",
+               matcher_version="M", components_expected="2", input_digest="S")
+    initial = command(7)
+    chunk = list(initial.transform([row, dict(row, hostname="b", components_expected="1")]))
+    check("only the complete host is acknowledged", [r["hostname"] for r in chunk] == ["b"])
+    final = list(initial.transform([dict(row, name="second")]))[0]
+    check("complete zero-finding receipt counts all protocol chunks",
+          final["components_matched"] == 2 and final["findings_produced"] == 0
+          and final["match_feed_gen"] == 7 and final["match_digest"] == "D"
+          and final["input_digest"] == "S" and final["match_id"] == chunk[0]["match_id"])
+    check("no generation, no receipt", not list(command(0).transform([row,row])))
+    interrupted = command(7)
+    check("missing last chunk holds closure", not list(interrupted.transform([row])))
+    try:
+        list(interrupted.transform([dict(row,digest="changed")]))
+    except ValueError:
+        check("mixed input rejected",True)
+    else:
+        check("mixed input rejected",False)
 
 
 def main():
-    print("Checkpoint attribution, truth table")
-    for was_dirty, matched, rgen, prev, cur, expected, why in CASES:
-        got = checkpoint_feed_gen(was_dirty, matched, rgen, prev, cur)
-        check(why, got == expected, "expected %r got %r" % (expected, got))
-
+    exercise_chunks()
     saved = open(os.path.join(APP, "default", "savedsearches.conf"), encoding="utf-8").read()
-
-    # --- 1. the matcher records the generation it actually used --------------
-    print("\nFix 1: the receipt records the generation in force at match time")
+    matcher = open(os.path.join(APP, "bin", "riskability_match.py"), encoding="utf-8").read()
+    macros = open(os.path.join(APP, "default", "macros.conf"), encoding="utf-8").read()
     mat = norm(stanza(saved, "Riskability - materialise findings"))
-    check("the matcher reads the current feed generation",
-          "lookup riskability_feedstate_lookup _key AS rk_fs OUTPUT generation AS rk_feed_gen" in mat)
-    check("it stamps match_feed_gen on receipts only",
-          'eval match_feed_gen = if(record_type == "match_receipt", coalesce(rk_feed_gen, "none"), null())' in mat)
-    check('a run with no feed records "none" rather than nothing',
-          'coalesce(rk_feed_gen, "none")' in mat)
-    check("match_feed_gen survives into the findings index",
-          re.search(r"fields [^|]*\bmatch_feed_gen\b", mat) is not None)
-    check("the lookup happens after the match, not before",
-          mat.index("riskabilitymatch") < mat.index("riskability_feedstate_lookup"))
-
-    # --- 2. the checkpoint uses it ------------------------------------------
-    print("\nFix 1: the checkpoint stamps the receipt's generation, not the clock's")
     chk = norm(stanza(saved, "Riskability - checkpoint matched hosts"))
-    check("the receipt's generation is read back",
-          "latest(match_feed_gen) AS receipt_gen BY hostname" in chk)
-    check("feed_gen is decided by a case, not an unconditional current value",
-          "eval feed_gen = case(" in chk)
-    check("a host the matcher skipped keeps its previous generation",
-          "was_dirty == 1 AND rk_matched == 0, prev_gen" in chk)
-    check("a matched host is credited with what its receipt names",
-          "was_dirty == 1 AND rk_matched == 1 AND isnotnull(receipt_gen)" in chk)
-    check('a receipt of "none" stores a null generation, keeping the host dirty',
-          'if(receipt_gen == "none", null(), receipt_gen)' in chk)
-    check("the old unconditional stamp is gone",
-          "eval feed_gen = if(was_dirty == 1 AND rk_matched == 0, prev_gen, feed_gen)" not in chk)
-    check("the helper field is not written to the collection",
-          "fields - receipt_run, receipt_gen" in chk)
+    ack = norm(stanza(saved, "Riskability - acknowledge folded matches"))
+    check("command stamps its pinned generation and inventory",
+          'match_feed_gen=self._gen()' in matcher and 'match_digest=row["digest"]' in matcher)
+    check("a partial chunk or absent feed grants no receipt", "total != expected or not self._gen()" in matcher)
+    check("no late reads of a moving generation",
+          all("riskability_feedstate_lookup" not in q for q in (mat,chk)))
+    check("checkpoint uses complete receipts only",
+          "riskability_complete_receipts" in chk and "feed_gen=match_feed_gen" in chk
+          and "digest=match_digest" in chk and "append=true" in chk)
+    check("both folds use distinct persisted keys for the exact run",
+          saved.count("`riskability_apply_fold`")==2 and
+          "dc(finding_key) AS rows_at_run BY hostname last_match_run match_id" in macros)
+    check("acknowledgement binds the exact receipt and count",
+          all(term in ack for term in ("state_id==match_id","match_id==checkpoint_id",
+              "tonumber(rows_at_run)==tonumber(findings_produced)","findings_produced==0","digest_changed_at")))
 
     # --- 3. the watchdog can see the impossible state -----------------------
     print("\nFix 3: the watchdog notices a match that predates its own feed")

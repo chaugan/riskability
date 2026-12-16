@@ -275,28 +275,12 @@ class AIAdminHandler(PersistentServerConnectionApplication):
         except Exception:
             return None
 
-    def _heal_mirror(self, service, current):
-        """Re-assert the view ACL from the switch when the two disagree.
-
-        The ACL is written when the switch is saved and at no other time, so
-        a switch that was flipped before this mirror existed, or a search head
-        whose local metadata was lost, leaves the page closed to everyone but
-        admins while AI is on. Every admin visit to the settings page is a
-        chance to notice and put it right; it costs one read when they agree.
-        """
-        enabled = str(current.get("enabled") or "0") == "1"
-        state = self._view_open(service)
-        if state is None or state == enabled:
-            return
-        try:
-            self._mirror_enabled(service, enabled)
-        except Exception:
-            pass
-
     def _get(self, request):
         service = self._service(request)
         current = self._read_config(service)
-        self._heal_mirror(service, current)
+        # Report replication lag without reapplying an older setting on GET.
+        state = self._view_open(service)
+        pending = state is not None and state != (str(current.get("enabled")) == "1")
         # The test history is written to the same stanza by _note_test but is
         # not a setting, so load_config drops it with every other unknown key;
         # it is read here on its own, or the page said "never run" for ever.
@@ -305,7 +289,7 @@ class AIAdminHandler(PersistentServerConnectionApplication):
         except Exception:
             current["last_test"] = ""
         return _reply(200, {
-            "config": current,
+            "config": current, "view_sync_pending": pending,
             "password_set": self._password_set(service),
             "searches": self._search_states(service),
             "presets": {name: {"label": preset["label"], "values": preset["values"]}

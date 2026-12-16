@@ -7,6 +7,17 @@
        condition that matters is a receipt saying findings were produced with no
        state rows carrying that run. -->
   <search>
+    <query>| `riskability_collection_health`
+| where health IN ("error","stale","overdue")
+| stats count AS problems</query>
+    <earliest>0</earliest><latest>now</latest>
+    <refresh>5m</refresh>
+    <done>
+      <condition match="$result.problems$ &gt; 0"><set token="rk_collector_warning">$result.problems$</set></condition>
+      <condition><unset token="rk_collector_warning"></unset></condition>
+    </done>
+  </search>
+  <search>
     <query>index=`riskability_index_findings` sourcetype=riskability:findings
     record_type="match_receipt"
     earliest=0 latest=+10y
@@ -14,7 +25,7 @@
 | stats max(match_run) AS match_run, sum(findings_produced) AS findings_produced BY hostname
 | where findings_produced &gt; 0
 | lookup riskability_matchstate_lookup hostname OUTPUT folded_run
-| eval acknowledged = if(isnotnull(folded_run) AND abs(tonumber(folded_run) - match_run) &lt; 300, 1, 0)
+| eval acknowledged = if(isnotnull(folded_run) AND tonumber(folded_run)==match_run, 1, 0)
 | where acknowledged == 0
 | stats count AS stale</query>
     <earliest>0</earliest>
@@ -29,166 +40,45 @@
     </done>
   </search>
 
-
-  <!-- Is there a feed at all? The app used to lean on Splunk's own setup gate to
-       say this, which turned out to block the very page that clears it, so the
-       app now says it itself and the gate is gone (see is_configured in
-       app.conf). Counted rather than tested for a field, because an import that
-       is still running writes the row before the counts land. -->
+  <!-- Is there a feed at all, and is it stale? Counted rather than tested for
+       a field, because an import that is still running writes the row before
+       the counts land. Live operational state: never hidden by Panel notes. -->
   <search>
     <query>| inputlookup riskability_feedstate_lookup
 | search _key=current
 | where isnotnull(generation) AND isnotnull(imported_at)
-| stats count AS feeds</query>
+| stats count AS feeds, max(imported_at) AS imported_at
+| eval feed_days = if(feeds &gt; 0, round((now() - imported_at) / 86400, 1), 0),
+       feed_stale = if(feeds &gt; 0 AND (now() - imported_at) / 86400 &gt; 30, 1, 0),
+       feed_at = if(feeds &gt; 0, strftime(imported_at, "%Y-%m-%d"), "never")</query>
     <earliest>0</earliest>
     <latest>now</latest>
     <done>
-      <condition match="$result.feeds$ &gt; 0">
+      <condition match="$result.feeds$ = 0">
+        <set token="no_feed">1</set>
+        <unset token="feed_stale"></unset>
+        <set token="feed_at">never</set>
+        <set token="feed_days">0</set>
+      </condition>
+      <condition match="$result.feed_stale$ = 1">
         <unset token="no_feed"></unset>
+        <set token="feed_stale">1</set>
+        <set token="feed_at">$result.feed_at$</set>
+        <set token="feed_days">$result.feed_days$</set>
       </condition>
       <condition>
-        <set token="no_feed">1</set>
+        <unset token="no_feed"></unset>
+        <unset token="feed_stale"></unset>
+        <set token="feed_at">$result.feed_at$</set>
+        <set token="feed_days">$result.feed_days$</set>
       </condition>
     </done>
   </search>
 
-  <label>Start here</label>
-  <description>What this app does, what its numbers mean, and what they do not.</description>
-
-  <row depends="$no_feed$">
-    <panel>
-      <html>
-        <div class="rk-status rk-warn">
-          <b>No vulnerability feed has been imported yet, so nothing can be assessed.</b>
-          <span>
-            Every count in this app is zero until an offline feed is imported, and a
-            zero here does not mean a clean fleet. An administrator builds the feed on
-            a machine with internet access and imports the bundle on
-            <b>Administration &#8594; Feed administration</b>, which only administrators
-            can see. Inventory from your forwarders can arrive before or after the feed;
-            the app matches whatever it has once both are present.
-          </span>
-        </div>
-      </html>
-    </panel>
-  </row>
-
-  <row>
-    <panel>
-      <html>
-        <div class="rk-start-lede">
-          <h2>Riskability finds known vulnerabilities in the software your fleet actually has
-              installed, using CVE databases you carry in by hand.</h2>
-          <p>
-            Built for search heads with no internet access. Nothing calls out: the vulnerability
-            data is a file you build on a connected machine and import on
-            <b>Feed administration</b>; inventory arrives from <b>swinv</b> through your
-            forwarders.
-          </p>
-          <p class="rk-start-honest">
-            <b>An empty panel means <em>nothing was found</em>, not that there is nothing to
-            find.</b> A feed never imported, a host that stopped reporting, and a package no
-            advisory covers all produce the same zero. Hence the three clocks below and the
-            <b>Coverage</b> page.
-          </p>
-        </div>
-      </html>
-    </panel>
-  </row>
-
-  <row>
-    <panel>
-      <title>Feed age</title>
-      <single>
-        <search>
-          <query>| inputlookup riskability_feedstate_lookup
-| search _key=current
-| eval days = round((now() - imported_at) / 86400, 1)
-| fields days</query>
-        </search>
-        <option name="underLabel">days since the CVE data was imported</option>
-        <option name="rangeColors">["0x53a051","0xf8be34","0xdc4e41"]</option>
-        <option name="rangeValues">[7,30]</option>
-        <option name="useColors">1</option>
-        <option name="drilldown">none</option>
-      </single>
-    </panel>
-    <panel>
-      <title>Newest inventory</title>
-      <single>
-        <search>
-          <query>| `riskability_hosts_seen`
-| stats max(host_last_scan) AS t
-| eval hours = round((now() - t) / 3600, 1)
-| fields hours</query>
-        </search>
-        <option name="underLabel">hours since any host last reported</option>
-        <!-- Deliberately not coloured. This went amber at six hours and red at
-             forty eight, which says a fleet collected twice a week is failing
-             when it is doing exactly what it was set up to do. Whether a gap is
-             too long depends on the host's own rhythm, and the panel below
-             judges precisely that, against each host rather than against one
-             number for everybody. A number that is red on a correctly running
-             fleet teaches people to ignore red. -->
-        <option name="useColors">0</option>
-        <option name="drilldown">none</option>
-      </single>
-    </panel>
-    <panel>
-      <title>Last match</title>
-      <single>
-        <search>
-          <query>| inputlookup riskability_matchstate_lookup
-| stats max(matched_at) AS t
-| eval hours = round((now() - t) / 3600, 1)
-| fields hours</query>
-        </search>
-        <option name="underLabel">hours since inventory was compared to the feed</option>
-        <!-- Not coloured either, for the same reason as the one beside it.
-             Nothing is compared when nothing new has arrived, so on a fleet
-             that is behaving exactly as intended this climbs for ever and goes
-             red for having nothing to do. Whether the pipeline is actually
-             running is a different question, and the cycle panel below answers
-             it directly rather than by inference from an age. -->
-        <option name="useColors">0</option>
-        <option name="drilldown">none</option>
-      </single>
-    </panel>
-    <panel>
-      <title>Hosts reporting</title>
-      <single>
-        <search>
-          <query>| `riskability_hosts_seen` | stats count AS n</query>
-        </search>
-        <option name="underLabel">seen at least once</option>
-        <option name="drilldown">none</option>
-        <option name="useColors">0</option>
-      </single>
-    </panel>
-  </row>
-
-  <!-- Hosts that have gone quiet against their OWN pattern.
-       Deliberately not a <single>: a single value tile with rangeColors colours
-       a count, so the same situation goes red on a large fleet and stays grey on
-       a small one. And deliberately not a flat threshold, because the fleet that
-       scans hourly and the fleet that scans only after a deliberate change
-       cannot share one number. A host is late past twice its own observed
-       interval; a host with fewer than three observed intervals is never
-       alarmed on at all.
-       The failure to avoid here is crying wolf. A false alarm does not waste a
-       glance, it disarms the channel: an operator who learns this panel goes red
-       for machines he knows are deliberately quiet will dismiss the next red by
-       reflex, on the same widget, and that next one is the dead collector. -->
   <!-- Feeds the fleet contact card. Dashboard level rather than inside the
        panel, because that is where a done handler fires dependably; the verdict
        is still built in the search, beside the numbers it describes, so the two
        cannot come to disagree. -->
-  <!-- fillnull, and not for tidiness. On an install where no host has reported
-       yet the lookup is empty, and stats returns its one row carrying only
-       count: sum() over nothing produces no field at all, so late, on_schedule
-       and unlearned were absent rather than zero. The done handler below then
-       set each token to the literal string "$result.late$", and that is what a
-       first-time visitor read on the landing page. -->
   <search id="fleetstate">
     <query>| inputlookup riskability_hostcadence_lookup
 | eval is_late = if(tonumber(learned) = 1 AND tonumber(late) = 1, 1, 0)
@@ -221,13 +111,7 @@
 
   <!-- The two schedules an hour dial cannot show. Built as one sentence in the
        search rather than as a table, because the panel needs a line of prose
-       and the number of them is not fixed. Standalone, so its done handler
-       fires: a base search is not dispatched until a panel consumes its rows,
-       and an html panel reading a token is not a consumer. -->
-  <!-- count first, because values() over no rows returns no ROW at all rather
-       than an empty field, and a search that returns nothing never fires its
-       done handler: the token would keep its literal name on the page. An
-       install with every daily search disabled is the case that reaches it. -->
+       and the number of them is not fixed. -->
   <search id="offhour">
     <query>| rest /servicesNS/nobody/riskability/saved/searches splunk_server=local
 | search eai:acl.app=riskability cron_schedule=* is_scheduled=1
@@ -253,131 +137,44 @@
     </done>
   </search>
 
-  <row>
-    <panel>
-      <title>Hosts that have gone quiet against their own pattern</title>
-      <!-- The verdict sentence is computed in the search beside the counts it
-           describes rather than selected by tokens in a done handler. Two
-           reasons, and the second is the one that decided it. A token set from
-           $result$ in a done handler does not fire reliably here: the branch
-           silently falls through to its default, so the panel renders a
-           confident sentence about the wrong state. And a sentence built from
-           the same row as the numbers cannot come to disagree with them. -->
-      <!-- One row that had to hold four counts and a 300 character paragraph.
-           A table cell is the wrong container for prose, and "What that means"
-           as a column heading over a sentence is a table pretending. The counts
-           keep the colour the table's Gone quiet cell had: green at zero, red
-           at one or more. That is the panel that has to go red when a host
-           stops reporting, so it is the one thing here that must not become
-           plain text. -->
-      <html depends="$f_state$">
-        <div class="rk-fleet">
-          <div class="rk-fleet-count rk-fleet-$f_state$">
-            <span>Gone quiet</span><b>$f_late$</b>
-          </div>
-          <div class="rk-fleet-count">
-            <span>Contacting on schedule</span><b>$f_on$</b>
-          </div>
-          <div class="rk-fleet-count">
-            <span>No rhythm learned yet</span><b>$f_new$</b>
-          </div>
-          <div class="rk-fleet-count">
-            <span>Hosts known</span><b>$f_total$</b>
-          </div>
-          <p class="rk-fleet-verdict">$f_verdict$</p>
-        </div>
-      </html>
-      <html>
-        <div class="rk-status rk-note">
-          <b>Judged against each host, never against one number for the fleet.</b>
-          <span>
-            A machine scanned hourly is in trouble after two days; a machine scanned only when
-            somebody changes it is fine after two months. This counts the collector going
-            silent, never the software getting old. If a host here is collected on demand and
-            you want it watched anyway, run swinv's heartbeat on a timer and keep the full
-            collection on change: 309 bytes a scan removes the ambiguity entirely.
-          </span>
-        </div>
-      </html>
-    </panel>
-    <panel>
-      <title>The Riskability Cycle</title>
-      <!-- Almost every schedule in this app is hourly, so one turn of the dial
-           is one full cycle of the pipeline.
+  <label>Start here</label>
+  <description>Current vulnerability work list, data freshness, and how to read every count in this app.</description>
 
-           How each job last finished comes from the search jobs endpoint rather
-           than from the scheduler's log in _internal. Both describe the same
-           runs, but reading an index needs a capability a restricted role
-           often does not have, and this panel already has to read
-           saved/searches to know the schedules at all. One permission surface
-           instead of two, and every one of the app's schedules is covered:
-           Splunk keeps the artefacts long enough that all of them are visible.
-
-           Drilldown is switched off on purpose: there is nothing useful to
-           drill to from a scheduled job, and left on, Splunk supplies its own
-           default and a click opens a raw SPL search. -->
-      <viz type="riskability.riskability_chart">
-        <search>
-          <query>| rest /servicesNS/nobody/riskability/saved/searches splunk_server=local
-| search eai:acl.app=riskability cron_schedule=* is_scheduled=1
-| rex field=cron_schedule "^(?&lt;sched_min&gt;\d+)\s+(?&lt;sched_hour&gt;\S+)"
-| where sched_hour=="*"
-| eval job_label = title
-| join type=left job_label
-    [| rest /services/search/jobs splunk_server=local
-     | search label="Riskability*"
-     | eval job_label = label, pub = strptime(published, "%Y-%m-%dT%H:%M:%S.%3N%z")
-     | sort 0 - pub
-     | stats first(isFailed) AS failed, first(runDuration) AS secs BY job_label]
-| eval label = replace(title, "^Riskability - ", "")
-| eval minute = tonumber(sched_min)
-| eval state = case(isnull(failed), "unknown", tonumber(failed) = 1, "failed", 1=1, "success")
-| eval seconds = round(tonumber(coalesce(secs, 0)), 2)
-| table label, minute, state, seconds
-| sort minute</query>
-          <earliest>-3h</earliest>
-          <latest>now</latest>
-          <refresh>60</refresh>
-          <refreshType>delay</refreshType>
-        </search>
-        <option name="riskability.riskability_chart.chartType">schedule</option>
-        <option name="riskability.riskability_chart.drilldown">disabled</option>
-        <option name="riskability.riskability_chart.emptyText">No scheduled searches were readable. This panel reads the app's own schedules through Splunk's REST endpoints, so an account that cannot see them gets nothing here rather than a picture of an idle pipeline.</option>
-        <option name="height">330</option>
-      </viz>
-      <html depends="$offhour_line$">
-        <div class="rk-offhour"><b>Not on the hour:</b> $offhour_line$</div>
-      </html>
-    </panel>
+  <!-- Live operational warnings stay in the first viewport and never carry
+       rk-help-note, so toggling Panel notes off never hides them. -->
+  <row depends="$rk_collector_warning$">
+    <panel><html><div class="rk-status rk-warn rk-status-live">
+      <b>External sources needing attention · $rk_collector_warning$</b>
+      <a href="riskability_evidence">Review delayed, stale or failed collections</a>.
+      Riskability retains the last valid inventory until the next successful delivery.
+    </div></html></panel>
   </row>
-
-  <row>
+  <row depends="$no_feed$">
     <panel>
       <html>
-        <div class="rk-start-note">
-          <b>Every number here is only as current as the oldest of those three.</b>
-          A fresh scan against a six-month-old feed finds six-month-old vulnerabilities.
+        <div class="rk-status rk-warn" style="margin:0">
+          <b>No vulnerability feed has been imported yet, so nothing can be assessed.</b>
+          <span>
+            Every count in this app is zero until an offline feed is imported, and a
+            zero here does not mean a clean fleet. An administrator builds the feed on
+            a machine with internet access and imports the bundle on
+            <b>Administration &#8594; Feed administration</b>, which only administrators
+            can see. Inventory from your forwarders can arrive before or after the feed;
+            the app matches whatever it has once both are present.
+          </span>
         </div>
       </html>
     </panel>
   </row>
 
-  <row>
+  <row depends="$feed_stale$">
     <panel>
       <html>
-        <div class="rk-status" style="margin:0">
-          <b>A host with nothing new to report is not a host that stopped reporting.</b>
+        <div class="rk-status rk-bad" style="margin:0">
+          <b>Vulnerability feed is $feed_days$ days old (imported $feed_at$).</b>
           <span>
-            swinv sends a <b>heartbeat</b> every scan - a digest of the component list - and the
-            full list only when that digest changes, so most scans are a few hundred bytes
-            rather than a few megabytes and only changed hosts are re-matched.
-          </span>
-          <span>
-            <b>Last inventory</b> above therefore tracks heartbeats, not full scans: it shows the
-            host is still talking. Findings come from its last full component list, which may
-            predate the last heartbeat and is still current, because the digest confirms nothing
-            changed. Collectors that send no heartbeat still work; the app computes the digest
-            itself.
+            Vulnerabilities published since that import cannot be matched. A flat or falling
+            count on an ageing feed is blindness, not improvement.
           </span>
         </div>
       </html>
@@ -406,7 +203,7 @@
 | stats max(match_run) AS match_run, sum(findings_produced) AS findings_produced BY hostname
 | where findings_produced &gt; 0
 | lookup riskability_matchstate_lookup hostname OUTPUT folded_run
-| eval acknowledged = if(isnotnull(folded_run) AND abs(tonumber(folded_run) - match_run) &lt; 300, 1, 0)
+| eval acknowledged = if(isnotnull(folded_run) AND tonumber(folded_run)==match_run, 1, 0)
 | where acknowledged == 0
 | eval matched = strftime(match_run, "%Y-%m-%d %H:%M:%S")
 | eval folded = if(isnull(folded_run) OR folded_run="", "never",
@@ -425,65 +222,295 @@
     </panel>
   </row>
 
+  <!-- Compact freshness reminder + direct work-list jump in the first viewport. -->
+  <row>
+    <panel>
+      <html>
+        <div class="rk-start-strip">
+          <span><b>An empty panel means <em>nothing was found</em>, not a clean fleet.</b> Every count below is only as current as the feed, inventory and match clocks beside it.</span>
+          <span class="rk-start-strip-links">
+            <a class="rk-guide-link" href="riskability_overview">Fleet overview</a>
+            <a class="rk-guide-link" href="riskability_executive">Executive summary</a>
+            <a class="rk-guide-link" href="riskability_findings">Open work list</a>
+          </span>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <!-- First-viewport analyst actions: Open, New (7d), Accepted, and Components.
+       Every count is neutral (consistent with Fleet overview) and actionable
+       both by tile click and by explicit keyboard-accessible link. -->
   <row>
     <panel>
       <title>Open findings</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
-          <query>| inputlookup riskability_openstate_host_lookup | stats sum(findings) AS n</query>
+          <query>| inputlookup riskability_openstate_host_lookup | stats sum(findings) AS n | fillnull value=0 n</query>
         </search>
-        <option name="underLabel">excluding accepted risks</option>
-        <!-- Also not coloured. Amber above one finding and red above a
-             hundred means every real fleet is permanently red, which is not a
-             signal, it is wallpaper. What to do about the count is the whole
-             point of the pages this one links to; the size of it is not a
-             verdict on its own. -->
-        <option name="useColors">0</option>
-        <option name="drilldown">none</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Open findings</option>
+        <option name="riskability.riskability_chart.valueLabel">excluding accepted risks</option>
+        <option name="riskability.riskability_chart.drilldown">enabled</option>
+        <option name="height">92</option>
+        <drilldown>
+          <link target="_self">/app/riskability/riskability_findings?form.found_days=0&amp;form.accepted_tok=hide&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.path_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=all</link>
+        </drilldown>
+      </viz>
+      <html>
+        <div class="rk-tile-action-row">
+          <a class="rk-tile-action" href="riskability_findings?form.found_days=0&amp;form.accepted_tok=hide&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.path_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=all">View open findings &#8594;</a>
+        </div>
+      </html>
     </panel>
     <panel>
       <title>New findings</title>
-      <!-- From the same hourly rollup as Open findings beside it, so the two
-           never disagree, and the link lands on Findings with the same three
-           conditions: open, not accepted, first reported in the last 7 days,
-           at every confidence. new_7d counts by first_found, the match run
-           that first reported a finding, not by when the inventory was
-           collected, or a new feed's findings on unchanged software would
-           never count as new. fillnull so an empty fleet reads 0, not N/A. -->
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| inputlookup riskability_openstate_host_lookup | stats sum(new_7d) AS n | fillnull value=0 n</query>
         </search>
-        <option name="underLabel">first reported in the last 7 days; click to list them</option>
-        <option name="useColors">0</option>
-        <option name="drilldown">all</option>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">New findings</option>
+        <option name="riskability.riskability_chart.valueLabel">first reported in the last 7 days</option>
+        <option name="riskability.riskability_chart.drilldown">enabled</option>
+        <option name="height">92</option>
         <drilldown>
-          <link target="_self">/app/riskability/riskability_findings?form.found_days=7&amp;form.accepted_tok=hide&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.path_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=scope%3D*</link>
+          <link target="_self">/app/riskability/riskability_findings?form.found_days=7&amp;form.accepted_tok=hide&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.path_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=all</link>
         </drilldown>
-      </single>
+      </viz>
+      <html>
+        <div class="rk-tile-action-row">
+          <a class="rk-tile-action" href="riskability_findings?form.found_days=7&amp;form.accepted_tok=hide&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.path_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=all">View new findings &#8594;</a>
+        </div>
+      </html>
     </panel>
     <panel>
       <title>Accepted risks</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
-          <query>| inputlookup riskability_openstate_host_lookup | stats sum(accepted) AS n</query>
+          <query>| inputlookup riskability_openstate_host_lookup | stats sum(accepted) AS n | fillnull value=0 n</query>
         </search>
-        <option name="underLabel">excluded on purpose, with a recorded reason</option>
-        <option name="drilldown">none</option>
-        <option name="useColors">0</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Accepted risks</option>
+        <option name="riskability.riskability_chart.valueLabel">excluded with a recorded reason</option>
+        <option name="riskability.riskability_chart.drilldown">enabled</option>
+        <option name="height">92</option>
+        <drilldown>
+          <link target="_self">/app/riskability/riskability_exceptions</link>
+        </drilldown>
+      </viz>
+      <html>
+        <div class="rk-tile-action-row">
+          <a class="rk-tile-action" href="riskability_exceptions">Review risk exceptions &#8594;</a>
+        </div>
+      </html>
     </panel>
     <panel>
       <title>Components tracked</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
-          <query>| inputlookup riskability_matchstate_lookup | stats sum(n_components) AS n</query>
+          <query>| inputlookup riskability_matchstate_lookup | stats sum(n_components) AS n | fillnull value=0 n</query>
         </search>
-        <option name="underLabel">installed pieces of software seen</option>
-        <option name="drilldown">none</option>
-        <option name="useColors">0</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Components tracked</option>
+        <option name="riskability.riskability_chart.valueLabel">installed pieces of software seen</option>
+        <option name="riskability.riskability_chart.drilldown">enabled</option>
+        <option name="height">92</option>
+        <drilldown>
+          <link target="_self">/app/riskability/riskability_coverage</link>
+        </drilldown>
+      </viz>
+      <html>
+        <div class="rk-tile-action-row">
+          <a class="rk-tile-action" href="riskability_coverage">Check coverage &#8594;</a>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <!-- Freshness clocks right beneath the work-list actions so both sit inside
+       the first viewport on 1366x768 and 1600x900 displays. -->
+  <row>
+    <panel>
+      <title>Feed age</title>
+      <viz type="riskability.riskability_chart">
+        <search>
+          <query>| inputlookup riskability_feedstate_lookup
+| search _key=current
+| eval days = round((now() - imported_at) / 86400, 1)
+| fields days</query>
+        </search>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">feed</option>
+        <option name="riskability.riskability_chart.metricName">Feed age</option>
+        <option name="riskability.riskability_chart.valueLabel">days since the CVE data was imported</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
+    </panel>
+    <panel>
+      <title>Newest inventory</title>
+      <viz type="riskability.riskability_chart">
+        <search>
+          <query>| `riskability_hosts_seen`
+| stats max(host_last_scan) AS t
+| eval hours = round((now() - t) / 3600, 1)
+| fields hours</query>
+        </search>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Newest inventory</option>
+        <option name="riskability.riskability_chart.valueLabel">hours since any host last reported</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
+    </panel>
+    <panel>
+      <title>Last match</title>
+      <viz type="riskability.riskability_chart">
+        <search>
+          <query>| inputlookup riskability_matchstate_lookup
+| stats max(matched_at) AS t
+| eval hours = round((now() - t) / 3600, 1)
+| fields hours</query>
+        </search>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Last match</option>
+        <option name="riskability.riskability_chart.valueLabel">hours since inventory matching</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
+    </panel>
+    <panel>
+      <title>Hosts reporting</title>
+      <viz type="riskability.riskability_chart">
+        <search>
+          <query>| `riskability_hosts_seen` | stats count AS n</query>
+        </search>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Hosts reporting</option>
+        <option name="riskability.riskability_chart.valueLabel">seen at least once</option>
+        <option name="riskability.riskability_chart.drilldown">enabled</option>
+        <option name="height">92</option>
+        <drilldown>
+          <link target="_self">/app/riskability/riskability_hosts</link>
+        </drilldown>
+      </viz>
+      <html>
+        <div class="rk-tile-action-row">
+          <a class="rk-tile-action" href="riskability_hosts">Inspect hosts &#8594;</a>
+        </div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <title>Hosts that have gone quiet against their own pattern</title>
+      <html depends="$f_state$">
+        <div class="rk-fleet">
+          <div class="rk-fleet-count rk-fleet-$f_state$">
+            <span>Gone quiet</span><b>$f_late$</b>
+          </div>
+          <div class="rk-fleet-count">
+            <span>Contacting on schedule</span><b>$f_on$</b>
+          </div>
+          <div class="rk-fleet-count">
+            <span>No rhythm learned yet</span><b>$f_new$</b>
+          </div>
+          <div class="rk-fleet-count">
+            <span>Hosts known</span><b>$f_total$</b>
+          </div>
+          <p class="rk-fleet-verdict">$f_verdict$</p>
+        </div>
+      </html>
+      <html>
+        <div class="rk-status rk-note rk-help-note">
+          <b>Judged against each host, never against one number for the fleet.</b>
+          <span>
+            A machine scanned hourly is in trouble after two days; a machine scanned only when
+            somebody changes it is fine after two months. This counts the collector going
+            silent, never the software getting old. If a host here is collected on demand and
+            you want it watched anyway, run swinv's heartbeat on a timer and keep the full
+            collection on change: 309 bytes a scan removes the ambiguity entirely.
+          </span>
+        </div>
+      </html>
+    </panel>
+    <panel>
+      <title>The Riskability Cycle</title>
+      <viz type="riskability.riskability_chart">
+        <search>
+          <query>| rest /servicesNS/nobody/riskability/saved/searches splunk_server=local
+| search eai:acl.app=riskability cron_schedule=* is_scheduled=1
+| rex field=cron_schedule "^(?&lt;sched_min&gt;(?:\*/\d+|\d+(?:,\d+)*))\s+(?&lt;sched_hour&gt;\S+)"
+| where sched_hour=="*"
+| eval job_label = title
+| join type=left job_label
+    [| rest /services/search/jobs splunk_server=local
+     | search label="Riskability*"
+     | eval job_label = label, pub = strptime(published, "%Y-%m-%dT%H:%M:%S.%3N%z")
+     | sort 0 - pub
+     | stats first(isFailed) AS failed, first(runDuration) AS secs BY job_label]
+| eval label = replace(title, "^Riskability - ", "")
+| eval minute = if(substr(sched_min,1,2)=="*/",mvrange(0,60,tonumber(substr(sched_min,3))),split(sched_min,","))
+| mvexpand minute
+| eval minute=tonumber(minute)
+| eval label = if(title=="Riskability - update indexed data sources","check collection schedules",label)
+| eval state = case(isnull(failed), "unknown", tonumber(failed) = 1, "failed", 1=1, "success")
+| eval seconds = round(tonumber(coalesce(secs, 0)), 2)
+| table label, minute, state, seconds
+| sort minute</query>
+          <earliest>-3h</earliest>
+          <latest>now</latest>
+          <refresh>60</refresh>
+          <refreshType>delay</refreshType>
+        </search>
+        <option name="riskability.riskability_chart.chartType">schedule</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="riskability.riskability_chart.emptyText">No scheduled searches were readable. This panel reads the app's own schedules through Splunk's REST endpoints, so an account that cannot see them gets nothing here rather than a picture of an idle pipeline.</option>
+        <option name="height">330</option>
+      </viz>
+      <html depends="$offhour_line$">
+        <div class="rk-offhour"><b>Not on the hour:</b> $offhour_line$</div>
+      </html>
+    </panel>
+  </row>
+
+  <row>
+    <panel>
+      <html>
+        <div class="rk-start-lede">
+          <h2>Riskability finds known vulnerabilities in the software your fleet actually has
+              installed, using CVE databases you carry in by hand.</h2>
+          <p>
+            Import vulnerability definitions through <b>Feed administration</b>.
+            Use existing indexed inventory or file exports under <b>Administration → Data sources</b>.
+            Native <b>swinv</b> reports continue to work automatically.
+          </p>
+        </div>
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
+          <b>A host with nothing new to report is not a host that stopped reporting.</b>
+          <span>
+            swinv sends a <b>heartbeat</b> every scan - a digest of the component list - and the
+            full list only when that digest changes, so most scans are a few hundred bytes
+            rather than a few megabytes and only changed hosts are re-matched.
+          </span>
+          <span>
+            <b>Newest inventory</b> above therefore tracks heartbeats, not full scans: it shows the
+            host is still talking. Findings come from its last full component list, which may
+            predate the last heartbeat and is still current, because the digest confirms nothing
+            changed. Collectors that send no heartbeat still work; the app computes the digest
+            itself.
+          </span>
+        </div>
+      </html>
     </panel>
   </row>
 
@@ -535,7 +562,7 @@
               <b>Reach decides the order of the work</b>
               <p>The collector also records what is <em>listening</em>, which process holds the
                  socket, and which containers run behind it. On this fleet that separates a few
-                 reachable findings from tens of thousands that are not; see <b>Exposure</b>.
+                 reachable findings from tens of thousands that are not; see <a class="rk-guide-link" href="riskability_exposure">Exposure</a>.
                  Reach re-orders the work, never shortens it: an unreachable vulnerability is
                  still a vulnerability, and a host whose collector is too old to report ports is
                  shown as <b>not assessed</b>, not safe.</p>
@@ -591,7 +618,7 @@
           <p class="rk-funnel-warn">
             The chain says <em>&#8220;this class of weakness enables that technique&#8221;</em>. It
             does not say an adversary used it, or that it is exploitable in your environment. Use
-            the <b>KEV</b> and <b>EPSS</b> columns on <b>Findings</b> for that: real-world
+            the <b>KEV</b> and <b>EPSS</b> columns on <a class="rk-guide-link" href="riskability_findings">Findings</a> for that: real-world
             exploitation rather than classification.
           </p>
         </div>
@@ -617,14 +644,11 @@
         <option name="riskability.riskability_chart.chartType">stackedbar</option>
         <option name="riskability.riskability_chart.valueLabel">CVEs</option>
         <option name="riskability.riskability_chart.emptyText">No open findings to trace through the chain.</option>
-        <!-- Illustrative rather than navigational: a click here has nowhere
-             useful to go, and Splunk's default for a drilldown with no target
-             is to abandon the dashboard for a raw search. -->
         <option name="riskability.riskability_chart.drilldown">disabled</option>
         <option name="height">280</option>
       </viz>
       <html>
-        <div class="rk-start-note">
+        <div class="rk-start-note rk-help-note">
           The drop between these bars is what the mapping costs, not a defect. Read the
           ATT&amp;CK page as <em>&#8220;capabilities our open findings could hand an
           attacker&#8221;</em>, never as a complete picture of exposure.
@@ -638,36 +662,36 @@
       <title>Where to go</title>
       <html>
         <div class="rk-start-guide">
-          <div class="rk-guide-item"><b>Fleet overview</b>
-            <span>The numbers, and how stale they are.</span></div>
-          <div class="rk-guide-item"><b>Findings</b>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_overview">Fleet overview</a>
+            <span>The numbers, known-exploited vulnerabilities, and how stale the rollups are.</span></div>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_executive">Executive summary</a>
+            <span>The fleet's position on one printable briefing: exploited, reachable, open, accepted, and trust gates.</span></div>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_findings">Findings</a>
             <span>The working list: what to patch, ranked by likelihood of exploitation rather
               than severity.</span></div>
-          <div class="rk-guide-item"><b>Remediation</b>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_remediation">Remediation</a>
             <span>What was fixed, with the version change proving it, and what merely stopped
               being reported.</span></div>
-          <div class="rk-guide-item"><b>MITRE ATT&amp;CK</b>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_mitre">MITRE ATT&amp;CK</a>
             <span>Lossy classification of what open findings could enable. Context, not
               evidence.</span></div>
-          <div class="rk-guide-item"><b>Exposure</b>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_exposure">Exposure</a>
             <span>Which findings the network can reach, and which sit inside containers.
               Re-orders the work, never removes any of it.</span></div>
-          <div class="rk-guide-item"><b>Hosts</b>
-            <span>Every machine at a glance, and one machine in detail.</span></div>
-          <div class="rk-guide-item"><b>Network analysis</b>
-            <span>What the firewall has actually seen: which ports were reached, and the jumps a
-              permitted flow has made from an entry point. <em>Appears once an administrator
-              names a firewall source.</em></span></div>
-          <div class="rk-guide-item"><b>Coverage</b>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_hosts">Hosts</a>
+            <span>Every machine at a glance, or open <a class="rk-guide-link" href="riskability_host">Host detail</a> for one machine's full assessment ledger.</span></div>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_netevidence">Network analysis</a>
+            <span>What the firewall has actually seen: which ports were reached, and <a class="rk-guide-link" href="riskability_routes">Routes</a> showing permitted jumps from entry points. <em>Appears once an administrator names a firewall source.</em></span></div>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_coverage">Coverage</a>
             <span>What the app <em>cannot</em> see: ecosystems in the fleet the imported feed
               knows nothing about.</span></div>
-          <div class="rk-guide-item"><b>Risk exceptions</b>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_exceptions">Risk exceptions</a>
             <span>Findings handled another way, and how. Excluded from every risk number and
               counted separately, so they are never hidden.</span></div>
-          <div class="rk-guide-item"><b>CVE encyclopaedia</b>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_cve">CVE encyclopaedia</a>
             <span>What a vulnerability actually is, offline. Every CVE id on every page opens
               it here.</span></div>
-          <div class="rk-guide-item"><b>AI prioritization</b>
+          <div class="rk-guide-item"><a class="rk-guide-link" href="riskability_ai">AI prioritization</a>
             <span>The work queue with a language model's reasoning beside each CVE; the priority
               itself is computed from measured facts. <em>Appears once an administrator switches
               AI analysis on.</em></span></div>

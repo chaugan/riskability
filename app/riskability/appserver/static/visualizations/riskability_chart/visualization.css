@@ -9,18 +9,18 @@
     display: flex; flex-direction: column; gap: 4px;
     margin: 12px; padding: 12px 14px;
     border-left: 3px solid #708794; background: #23272e; border-radius: 3px;
-    font-size: 12px; line-height: 1.45; color: #d5d8dc;
+    font-size: 12px; line-height: 1.45; color: var(--rk-body, #d5dde5);
 }
-.riskability-chart .rk-viz-msg b { color: #f2f4f5; }
-.riskability-chart .rk-viz-warn { border-left-color: #f8be34; }
-.riskability-chart .rk-viz-warn b { color: #f8be34; }
-.riskability-chart .rk-viz-bad { border-left-color: #dc4e41; }
-.riskability-chart .rk-viz-bad b { color: #e26d63; }
+.riskability-chart .rk-viz-msg b { color: var(--rk-ink, #f2f4f6); }
+.riskability-chart .rk-viz-warn { border-left-color: var(--rk-warning, #f7c96a); }
+.riskability-chart .rk-viz-warn b { color: var(--rk-warning, #f7c96a); }
+.riskability-chart .rk-viz-bad { border-left-color: var(--rk-danger, #ff948b); }
+.riskability-chart .rk-viz-bad b { color: var(--rk-danger, #ff948b); }
 
 .riskability-chart .rk-viz-truncated {
     margin: 6px 12px 0; padding: 6px 10px;
-    border-left: 3px solid #f8be34; background: #2c2f34;
-    font-size: 11px; color: #f8be34;
+    border-left: 3px solid #f8be34; background: var(--rk-control, #30353d);
+    font-size: 11px; color: var(--rk-warning, #f7c96a);
 }
 
 /* Splunk paints its own "No results found." next to the visualization when a
@@ -39,4 +39,115 @@
     border-left: 3px solid #4a9fd8; background: #1d2733;
     font-size: 11px; color: #cfe3f2; line-height: 1.5;
 }
-.riskability-chart .rk-viz-filtered b { color: #7cc0ec; }
+.riskability-chart .rk-viz-filtered b { color: var(--rk-link, #80cbfa); }
+
+/* Keyboard- and screen-reader-accessible companion table & action controls. */
+.riskability-chart .rk-viz-a11y-bar {
+    display: flex; justify-content: flex-end; padding: 4px 8px 0;
+}
+.riskability-chart .rk-viz-a11y-btn {
+    background: var(--rk-control, #30353d); color: var(--rk-body, #d5dde5); border: 1px solid var(--rk-control-edge, #59636f);
+    border-radius: 3px; padding: 3px 10px; font-size: 11px; cursor: pointer;
+}
+.riskability-chart .rk-viz-a11y-btn:hover { border-color: var(--rk-link, #80cbfa); color: var(--rk-ink, #f2f4f6); }
+.riskability-chart .rk-viz-a11y-btn:focus-visible,
+.riskability-chart .rk-viz-a11y-action:focus-visible {
+    outline: 2px solid var(--rk-link, #80cbfa); outline-offset: 2px;
+}
+.riskability-chart .rk-viz-a11y-wrap {
+    margin: 6px 8px 4px; max-height: 240px; overflow: auto;
+    border: 1px solid var(--rk-rule, #353c45); border-radius: 3px; background: var(--rk-surface, #1a1d21);
+}
+.riskability-chart .rk-viz-a11y-table {
+    width: 100%; border-collapse: collapse; font-size: 11px; color: var(--rk-body, #d5dde5);
+}
+.riskability-chart .rk-viz-a11y-table th,
+.riskability-chart .rk-viz-a11y-table td {
+    text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--rk-edge, #414952);
+}
+.riskability-chart .rk-viz-a11y-table th {
+    background: #23272e; color: var(--rk-ink, #f2f4f6); font-weight: 600; position: sticky; top: 0;
+}
+.riskability-chart .rk-viz-a11y-action {
+    background: #23272e; color: var(--rk-link, #80cbfa); border: 1px solid var(--rk-control-edge, #59636f);
+    border-radius: 3px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+}
+.riskability-chart .rk-viz-a11y-action:hover {
+    background: var(--rk-control, #30353d); border-color: var(--rk-link, #80cbfa); color: var(--rk-ink, #f2f4f6);
+}
+.riskability-chart .rk-viz-a11y-note {
+    padding: 4px 8px; font-size: 11px; color: var(--rk-muted, #b1bbc4);
+}
+@media print {
+    .riskability-chart .rk-viz-a11y-bar,
+    .riskability-chart .rk-viz-a11y-wrap { display: none !important; }
+}
+
+/* Headline metrics share the chart drilldown contract, without a canvas. */
+.riskability-chart.rk-metric {
+    min-height: 0;
+    height: auto;
+    box-sizing: border-box;
+    padding: 3px 6px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+    gap: 5px;
+    font-variant-numeric: tabular-nums;
+    container-type: inline-size;
+}
+.riskability-chart.rk-metric .rk-number {
+    display: block;
+    font: inherit;
+    font-size: var(--rk-number, 32px);
+    font-size: clamp(20px, min(11cqi, 2.4vw), 36px);
+    letter-spacing: -.02em;
+    font-weight: 600;
+    line-height: 1.15;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+    margin: 0;
+}
+.riskability-chart .rk-number-plain { color: var(--rk-ink, #f2f4f6); }
+.riskability-chart .rk-number-good { color: var(--rk-good, #71d5ae); }
+.riskability-chart .rk-number-warning { color: var(--rk-warning, #f7c96a); }
+.riskability-chart .rk-number-high { color: #ffa569; }
+.riskability-chart .rk-number-danger { color: var(--rk-danger, #ff948b); }
+.riskability-chart button.rk-number { cursor: pointer; }
+.riskability-chart button.rk-number:hover { text-decoration: underline; text-underline-offset: .1em; }
+.riskability-chart button.rk-number:focus-visible { outline: 2px solid var(--rk-link, #80cbfa); outline-offset: 3px; }
+.riskability-chart .rk-number-note {
+    font-size: 12px;
+    color: var(--rk-muted, #b1bbc4);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+.riskability-chart .rk-number-track { background: #333c45; width: 100%; height: 6px; margin-top: 3px; }
+.riskability-chart .rk-number-track.rk-number-plain { color: var(--rk-link, #80cbfa); }
+.riskability-chart .rk-number-track > span { display: block; height: 100%; background: currentColor; }
+@media print {
+    .riskability-chart.rk-metric :is(.rk-number,.rk-number-note) { color: #24292e; }
+}
+/* Reserve vertical space for the keyboard controls inside fixed-height panels. */
+@media screen {
+    .riskability-chart:not(.rk-metric) {
+        display: flex;
+        flex-direction: column;
+    }
+    .riskability-chart .rk-viz-canvas { flex: 1 1 auto; min-height: 180px; }
+    .riskability-chart .rk-viz-a11y-bar { padding: 6px 6px 0; }
+    .riskability-chart .rk-viz-a11y-btn {
+        font-size: 12px; color: var(--rk-link, #80cbfa); border-color: var(--rk-edge, #414952);
+        background: transparent; padding: 5px 10px;
+    }
+    .riskability-chart .rk-viz-a11y-btn:hover { background: var(--rk-selected, #1e4156); }
+    .riskability-chart .rk-viz-a11y-wrap { max-height: min(38%,240px); }
+    .riskability-chart .rk-viz-a11y-table { font-size: 12px; }
+    .riskability-chart .rk-viz-a11y-table :is(td,th) { padding: 7px 12px; }
+    .riskability-chart .rk-viz-a11y-table th { background: var(--rk-header, #292f36); }
+}

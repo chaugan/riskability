@@ -17,69 +17,78 @@
 
 .riskability-grid .rk-grid-bar {
     display: flex; align-items: center; gap: 10px;
-    padding: 6px 4px; font-size: 12px; color: #9aa4ae;
+    padding: 6px 4px; font-size: 12px; color: var(--rk-muted, #b1bbc4);
 }
 .riskability-grid .rk-grid-count { margin-right: auto; }
 .riskability-grid .rk-grid-btn {
-    background: #2c2f34; color: #d5d8dc; border: 1px solid #46474a;
-    border-radius: 3px; padding: 4px 10px; font-size: 11px; cursor: pointer;
+    background: var(--rk-control, #30353d); color: var(--rk-body, #d5dde5); border: 1px solid var(--rk-control-edge, #59636f);
+    border-radius: 3px; padding: 4px 10px; font-size: 12px; min-height: 30px; cursor: pointer;
 }
-.riskability-grid .rk-grid-btn:hover { border-color: #6b6f76; color: #f2f4f5; }
+.riskability-grid .rk-grid-btn:hover { border-color: #6b6f76; color: var(--rk-ink, #f2f4f6); }
 
-/* Values that carry severity are tagged rather than merely coloured: colour
-   alone is not readable for everyone, so the outline gives a second cue. */
+/* Keep the label readable even when its marker uses a dark severity hue.
+   Evidence uses a square so the two scales are distinct without colour. */
 .riskability-grid .rk-grid-tag {
-    display: inline-block; padding: 1px 8px; border: 1px solid;
-    border-radius: 10px; font-size: 11px; line-height: 1.6;
-    font-weight: 600; letter-spacing: 0.2px;
-    /* A faint wash of the same colour, so the pill reads as a state at a
-       glance rather than as coloured text that happens to be in a box. */
-    background: currentColor;
-    background-blend-mode: normal;
+    display: inline-flex; gap: 6px; align-items: center;
+    font-size: 12px; color: var(--rk-ink, #f2f4f6);
 }
-/* currentColor as a background would hide the text, so the text is repainted
-   over it with a mix that keeps the label legible on any of the palette. */
-.riskability-grid .rk-grid-tag {
-    background: transparent;
-    box-shadow: inset 0 0 0 999px rgba(255, 255, 255, 0.06);
+.riskability-grid .rk-grid-tag::before {
+    content: ""; flex: 0 0 8px; height: 8px; border-radius: 50%;
+    background: var(--rk-marker);
 }
+.riskability-grid .rk-grid-tag-evidence::before { border-radius: 1px; }
 
 .riskability-grid .rk-grid-msg {
     display: flex; flex-direction: column; gap: 4px;
     margin: 12px; padding: 12px 14px;
     border-left: 3px solid #708794; background: #23272e; border-radius: 3px;
-    font-size: 12px; line-height: 1.45; color: #d5d8dc;
+    font-size: 12px; line-height: 1.45; color: var(--rk-body, #d5dde5);
 }
-.riskability-grid .rk-grid-msg b { color: #f2f4f5; }
-.riskability-grid .rk-grid-warn { border-left-color: #f8be34; }
-.riskability-grid .rk-grid-warn b { color: #f8be34; }
-.riskability-grid .rk-grid-bad { border-left-color: #dc4e41; }
-.riskability-grid .rk-grid-bad b { color: #e26d63; }
+.riskability-grid .rk-grid-msg b { color: var(--rk-ink, #f2f4f6); }
+.riskability-grid .rk-grid-warn { border-left-color: var(--rk-warning, #f7c96a); }
+.riskability-grid .rk-grid-warn b { color: var(--rk-warning, #f7c96a); }
+.riskability-grid .rk-grid-bad { border-left-color: var(--rk-danger, #ff948b); }
+.riskability-grid .rk-grid-bad b { color: var(--rk-danger, #ff948b); }
 
 .riskability-grid .rk-grid-truncated {
     margin: 4px 4px 0; padding: 6px 10px;
-    border-left: 3px solid #f8be34; background: #2c2f34;
-    font-size: 11px; color: #f8be34;
+    border-left: 3px solid #f8be34; background: var(--rk-control, #30353d);
+    font-size: 11px; color: var(--rk-warning, #f7c96a);
 }
 
 /* Tabulator's midnight theme is close to Splunk's dark panel but not the same
    grey; these pull it onto the app's palette rather than maintaining a fork. */
-.riskability-grid .tabulator { background: transparent; border: 1px solid #33383f;
+.riskability-grid .tabulator { background: transparent; border: 1px solid var(--rk-rule, #353c45);
                                font-size: 12px; }
-.riskability-grid .tabulator .tabulator-header { background: #2c2f34;
-                                                 border-bottom: 1px solid #46474a; }
-.riskability-grid .tabulator .tabulator-header .tabulator-col { background: #2c2f34;
-                                                                border-right: 1px solid #33383f; }
-.riskability-grid .tabulator .tabulator-header .tabulator-col-title { color: #d5d8dc;
+.riskability-grid .tabulator .tabulator-header { background: var(--rk-header, #292f36);
+                                                 border-bottom: 1px solid var(--rk-control-edge, #59636f); }
+.riskability-grid .tabulator .tabulator-header .tabulator-col { background: var(--rk-header, #292f36);
+                                                                border-right: 1px solid var(--rk-rule, #353c45); }
+.riskability-grid .tabulator .tabulator-header .tabulator-col-title { color: var(--rk-body, #d5dde5);
                                                                       font-weight: 600; }
-.riskability-grid .tabulator .tabulator-row { background: #212327; border-bottom: 1px solid #2c2f34; }
-.riskability-grid .tabulator .tabulator-row.tabulator-row-even { background: #23272e; }
-.riskability-grid .tabulator .tabulator-row:hover { background: #2c2f34 !important; }
-.riskability-grid .tabulator .tabulator-cell { color: #d5d8dc; border-right: 1px solid #2a2d33; }
+.riskability-grid .tabulator .tabulator-row { background: var(--rk-surface, #1a1d21); border-bottom: 1px solid var(--rk-rule, #353c45); }
+.riskability-grid .tabulator .tabulator-row.tabulator-row-even { background: #1d2126; }
+.riskability-grid .tabulator .tabulator-row:hover { background: var(--rk-hover, #253340) !important; }
+.riskability-grid .tabulator .tabulator-cell { color: var(--rk-body, #d5dde5); border-right: 1px solid #2a2d33; }
 .riskability-grid .tabulator .tabulator-header-filter input,
 .riskability-grid .tabulator .tabulator-header-filter select {
-    background: #1a1d21; color: #f2f4f5; border: 1px solid #46474a;
+    background: var(--rk-surface, #1a1d21); color: var(--rk-ink, #f2f4f6); border: 1px solid var(--rk-control-edge, #59636f);
     border-radius: 2px; font-size: 11px; padding: 2px 4px;
+}
+
+.riskability-grid { font-variant-numeric: tabular-nums; }
+.riskability-grid .rk-grid-bar { flex-wrap: wrap; }
+.riskability-grid .tabulator .tabulator-row.tabulator-selected,
+.riskability-grid .tabulator .tabulator-row.tabulator-selected:hover {
+    background: var(--rk-selected, #1e4156) !important;
+    box-shadow: inset 3px 0 var(--rk-link, #80cbfa);
+}
+.riskability-grid .tabulator .tabulator-row .tabulator-cell { padding-block: 7px; }
+.riskability-grid .tabulator .tabulator-footer {
+    background: var(--rk-header, #292f36); color: var(--rk-body, #d5dde5);
+}
+.riskability-grid .tabulator .tabulator-footer .tabulator-page.active {
+    color: var(--rk-link, #80cbfa); border-color: currentColor;
 }
 
 /* Only show the pointer where a click actually goes somewhere. */
@@ -97,7 +106,7 @@
     border-left: 3px solid #4a9fd8; background: #1d2733;
     font-size: 11px; color: #cfe3f2; line-height: 1.5;
 }
-.riskability-grid .rk-grid-filtered b { color: #7cc0ec; }
+.riskability-grid .rk-grid-filtered b { color: var(--rk-link, #80cbfa); }
 
 /* There is deliberately no `scrollbar-gutter: stable` on .tabulator-tableholder.
    Reserving the gutter looks like the obvious cure for "columns sized before
@@ -164,4 +173,78 @@
     max-height: 40vh;
     overflow-y: auto;
     line-height: 1.45;
+}
+
+/* Advisory links, direct Host detail links, and KEV row action links. */
+.riskability-grid .rk-grid-cve {
+    color: var(--rk-link, #80cbfa); text-decoration: none; white-space: nowrap;
+}
+.riskability-grid .rk-grid-cve:hover { color: #a7d5f5; text-decoration: underline; }
+
+.riskability-grid .rk-grid-host-cell {
+    display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+}
+.riskability-grid .rk-grid-host-name {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.riskability-grid .rk-grid-host-link {
+    flex: 0 0 auto; font-size: 10px; color: var(--rk-link, #80cbfa);
+    text-decoration: none; border: 1px solid #33485c;
+    border-radius: 2px; padding: 0 4px; line-height: 1.5;
+}
+.riskability-grid .rk-grid-host-link:hover {
+    color: var(--rk-ink, #f2f4f6); border-color: var(--rk-link, #80cbfa); background: #1d2733;
+}
+
+.riskability-grid .rk-grid-actions {
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+}
+.riskability-grid .rk-grid-action-link {
+    font-size: 11px; color: var(--rk-body, #d5dde5); text-decoration: none;
+    border: 1px solid var(--rk-control-edge, #59636f); background: #23272e;
+    border-radius: 3px; padding: 1px 7px; line-height: 1.5;
+}
+.riskability-grid .rk-grid-action-primary {
+    color: var(--rk-link, #80cbfa); border-color: #3f6d8f; background: #1d2733;
+}
+.riskability-grid .rk-grid-action-link:hover {
+    color: var(--rk-ink, #f2f4f6); border-color: var(--rk-link, #80cbfa); background: var(--rk-control, #30353d);
+}
+.riskability-grid .rk-grid-muted { color: var(--rk-muted, #b1bbc4); font-style: italic; }
+
+/* Expandable per-row details drawer (Found at, Summary, Type, Authority, etc.). */
+.riskability-grid .rk-grid-expand {
+    background: transparent; border: 1px solid var(--rk-control-edge, #59636f); border-radius: 2px;
+    color: var(--rk-body, #d5dde5); width: 20px; height: 20px; line-height: 16px;
+    padding: 0; font-size: 11px; cursor: pointer;
+}
+.riskability-grid .rk-grid-expand:hover { border-color: var(--rk-link, #80cbfa); color: var(--rk-ink, #f2f4f6); }
+.riskability-grid .rk-grid-details {
+    width: 100%; padding: 8px 14px 10px 44px;
+    background: var(--rk-surface, #1a1d21); border-top: 1px solid var(--rk-control, #30353d);
+    white-space: normal;
+}
+.riskability-grid .rk-grid-details dl {
+    display: grid; grid-template-columns: 120px 1fr; gap: 4px 14px;
+    margin: 0; font-size: 11px; line-height: 1.5;
+}
+.riskability-grid .rk-grid-details dt { color: var(--rk-muted, #b1bbc4); font-weight: 600; }
+.riskability-grid .rk-grid-details dd {
+    margin: 0; color: var(--rk-body, #d5dde5); overflow-wrap: anywhere; word-break: break-word;
+}
+
+/* Rows without a verified identifier cannot be selected for CVE actions. */
+.riskability-grid .rk-grid-unselectable .tabulator-row-header input[type="checkbox"],
+.riskability-grid .rk-grid-unselectable input[type="checkbox"] {
+    opacity: 0.25; cursor: not-allowed;
+}
+
+/* Keyboard focus visibility across grid controls and clickable rows. */
+.riskability-grid .rk-grid-btn:focus-visible,
+.riskability-grid .rk-grid-cve:focus-visible,
+.riskability-grid .rk-grid-host-link:focus-visible,
+.riskability-grid .rk-grid-action-link:focus-visible,
+.riskability-grid .rk-grid-expand:focus-visible,
+.riskability-grid .tabulator-row:focus-visible {
+    outline: 2px solid var(--rk-link, #80cbfa); outline-offset: 2px;
 }

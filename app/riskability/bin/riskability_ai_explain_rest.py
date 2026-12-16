@@ -2,6 +2,7 @@
 """On-demand deep explanation for one CVE a person actually opened.
 
     POST /riskability/ai_explain  {"cve_id": "CVE-2024-3094"}
+    POST /riskability/ai_explain  {"action": "status", "job_id": "..."}
 
 This is the only path in the app where a NON-ADMIN can cause the search head to
 call the model endpoint, so the reasoning for that is written down here rather
@@ -25,6 +26,18 @@ passSystemAuth), so the caller's own rights do not have to cover the stored
 secret or the admin-write verdict cache. An earlier version read the secret
 on the caller's session, which quietly limited the button to admins; a site
 that wants it narrower removes the capability from a role in authorize.conf.
+
+Async execution and cross-handler deduplication. Model calls for 1,200 tokens
+can exceed Splunk Web's proxy timeout, which turned slow answers into HTML 504
+pages and blocked splunkd worker threads. Cache hits still return HTTP 200
+immediately. Cache misses (and force re-runs) claim an atomic per-(cve_id, sig)
+record in the admin-only KV collection ``riskability_explain_jobs`` via
+``insert`` (409 Conflict deduplicates concurrent clicks across handler
+processes and search head cluster members), run the model call in a bounded
+background worker, and return HTTP 202 with a ``job_id`` if the model does not
+finish within a brief inline grace window. Clients poll completion via POST
+``{"action": "status", "job_id": "..."}`` so the existing POST-only capability
+and web.conf exposure remain unchanged.
 
 What this endpoint deliberately cannot do:
 
@@ -51,21 +64,18 @@ What this endpoint deliberately cannot do:
   "stored": false rather than looking identical to a success, because a
   permanent denial means every click is a fresh call and that should be
   visible rather than inferred.
-
-What it still does NOT have, said plainly rather than discovered later: any
-rate limit. A holder can call it once per analysed CVE with no per-user budget
-and no cap on requests in flight, and the model server it shares with the
-scheduled pipeline serves well under one request a second. That is acceptable
-only while the capability is admin-tier. It must be fixed before the analyst
-design above is built.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
+import threading
 import time
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
 
@@ -76,22 +86,47 @@ from splunk.persistconn.application import PersistentServerConnectionApplication
 from riskability import ai_config, ai_settings  # noqa: E402
 
 VERDICTS_COLLECTION = "riskability_aiverdicts"
+JOBS_COLLECTION = "riskability_explain_jobs"
 
 # The one place a longer answer is worth paying for. Not a setting: a knob here
 # would be the T3 threshold again, a control whose effect nobody can see.
 EXPLAIN_MAX_TOKENS = 1200
 
-# Interactive, so it does not inherit the batch timeout. request_timeout is
-# sized for the slowest card a site might run and can reach 600 seconds; a
-# person waiting at a browser has given up long before that, and a handler
-# blocked that long is a splunkd worker nobody can have back.
-EXPLAIN_TIMEOUT = 60
+# Upper bound for one explanation model call. Async execution keeps splunkd
+# HTTP workers free, so a loaded GPU can take up to two minutes without causing
+# a proxy 504 while still bounding stuck sockets.
+EXPLAIN_TIMEOUT = 120
+
+# Brief window to return fast answers inline in one round-trip before handing
+# back HTTP 202 + job_id for polling. Short enough to never approach proxy
+# timeouts.
+INLINE_WAIT_SECONDS = 1.0
+
+# Suggested client polling interval in milliseconds.
+POLL_AFTER_MS = 1500
+
+# Extra grace past the model timeout before a running KV job record is treated
+# as abandoned (e.g. worker crash or splunkd restart) and reclaimable.
+JOB_STALE_GRACE = 30
+
+# How long completed/failed job results remain readable in KV for pollers.
+JOB_RESULT_TTL = 600
+
+# Maximum concurrent in-flight explanation model calls per handler process.
+MAX_CONCURRENT_JOBS = 4
 
 # A CVE id and nothing else. The value is interpolated into a KV query and
 # rendered in a browser, and "it comes from our own dashboard" is not an
 # argument that survives anyone typing a URL.
-import re  # noqa: E402
 CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,19}$")
+JOB_ID_RE = re.compile(r"^[a-f0-9]{32}-[a-f0-9]{12}$")
+
+# Process-local fallback used ONLY if riskability_explain_jobs does not exist
+# yet in collections.conf (e.g., partial upgrade). When the KV collection
+# exists, all locking and polling happen through Splunk KV so deduplication
+# works across persistent handler processes and search head cluster members.
+_FALLBACK_LOCK = threading.Lock()
+_FALLBACK_JOBS: dict = {}
 
 SYSTEM_PROMPT_EXPLAIN = """You are a vulnerability analyst writing for a colleague who has opened one
 finding and wants to understand it.
@@ -157,9 +192,114 @@ def _log(message: str) -> None:
         pass
 
 
+def _dedupe_key(cve_id: str, sig: str) -> str:
+    return hashlib.sha256(
+        ("%s|%s" % (cve_id, sig or "")).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def _as_bool(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _as_int(value, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _exc_status(exc: Exception) -> int:
+    for attr in ("status", "code"):
+        raw = getattr(exc, attr, None)
+        if raw is not None:
+            try:
+                return int(raw)
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
+def _is_conflict(exc: Exception) -> bool:
+    if _exc_status(exc) == 409:
+        return True
+    msg = str(exc).lower()
+    return "409" in msg or "conflict" in msg or "duplicate" in msg or "already exists" in msg
+
+
+def _is_not_found(exc: Exception) -> bool:
+    if isinstance(exc, KeyError):
+        return True
+    if _exc_status(exc) == 404:
+        return True
+    msg = str(exc).lower()
+    return "404" in msg or "not found" in msg or "does not exist" in msg
+
+
+def _classify_model_error(raw_error: str) -> tuple[str, str, int]:
+    """Classify an endpoint failure without leaking URL or TLS details."""
+    low = str(raw_error or "").lower()
+    if ("within" in low and "second" in low) or "timed out" in low or "timeout" in low:
+        return (
+            "timeout",
+            "the model endpoint timed out before answering; an administrator "
+            "can see details in riskability_ai_explain.log",
+            504,
+        )
+    return (
+        "endpoint",
+        "the model endpoint did not answer; an administrator can see why in "
+        "riskability_ai_explain.log",
+        502,
+    )
+
+
+def _job_reply_payload(job: dict) -> dict:
+    """Shape a stored job record into a clean API response payload."""
+    state = str(job.get("status") or "running")
+    base = {
+        "status": state,
+        "job_id": str(job.get("job_id") or ""),
+        "cve_id": str(job.get("cve_id") or ""),
+    }
+    if state == "running":
+        base["poll_after_ms"] = POLL_AFTER_MS
+        if "deduplicated" in job:
+            base["deduplicated"] = _as_bool(job.get("deduplicated"), False)
+        return base
+    if state == "done":
+        base.update({
+            "explanation": str(job.get("explanation") or ""),
+            "cached": _as_bool(job.get("cached"), False),
+            "stored": _as_bool(job.get("stored"), False),
+            "stale": _as_bool(job.get("stale"), False),
+            "explained_at": _as_int(job.get("explained_at"), 0),
+            "latency_ms": _as_int(job.get("latency_ms"), 0),
+        })
+        return base
+    base.update({
+        "error": str(job.get("error") or "the explanation could not be produced"),
+        "error_kind": str(job.get("error_kind") or "endpoint"),
+        "latency_ms": _as_int(job.get("latency_ms"), 0),
+    })
+    return base
+
+
 class AIExplainHandler(PersistentServerConnectionApplication):
+    INLINE_WAIT_SECONDS = INLINE_WAIT_SECONDS
+
     def __init__(self, _command_line=None, _command_arg=None):
         super().__init__()
+        self._worker_sem = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
 
     def _log(self, message):
         _log(message)
@@ -177,6 +317,17 @@ class AIExplainHandler(PersistentServerConnectionApplication):
 
         try:
             body = self._body(request)
+            action = str(body.get("action") or "").strip().lower()
+            if action == "status" or (not action and body.get("job_id") and not body.get("cve_id")):
+                job_id = str(body.get("job_id") or "").strip().lower()
+                if not JOB_ID_RE.match(job_id):
+                    return _reply(400, {"error": "job_id is invalid", "error_kind": "invalid"})
+                service = self._system_service(request)
+                cfg = ai_settings.load_config(service)
+                if str(cfg.get("enabled", "0")).strip().lower() not in ("1", "true", "yes", "on"):
+                    return _reply(409, {"error": "AI analysis is switched off", "error_kind": "disabled"})
+                return self._poll_job(service, job_id)
+
             cve_id = str(body.get("cve_id") or "").strip().upper()
             if not CVE_RE.match(cve_id):
                 return _reply(400, {"error": "cve_id must look like CVE-2024-3094"})
@@ -193,7 +344,7 @@ class AIExplainHandler(PersistentServerConnectionApplication):
             service = self._system_service(request)
             cfg = ai_settings.load_config(service)
             if str(cfg.get("enabled", "0")).strip().lower() not in ("1", "true", "yes", "on"):
-                return _reply(409, {"error": "AI analysis is switched off"})
+                return _reply(409, {"error": "AI analysis is switched off", "error_kind": "disabled"})
 
             kv = service.kvstore[VERDICTS_COLLECTION].data
             rows = list(kv.query(**{"query": json.dumps({"cve_id": cve_id})}))
@@ -202,39 +353,244 @@ class AIExplainHandler(PersistentServerConnectionApplication):
                 # pipeline has not reached would let a click bypass the budget
                 # and the queue ordering that exist to bound model cost.
                 return _reply(404, {"error": "no analysis for this CVE yet; it is "
-                                             "still in the queue"})
+                                             "still in the queue",
+                                    "error_kind": "not_found"})
             verdict = rows[0]
+            sig = str(verdict.get("sig") or "")
 
             cached = verdict.get("explanation")
             cached_sig = verdict.get("explanation_sig")
             force = str(body.get("force") or "").strip().lower() in ("1", "true", "yes")
-            if cached and cached_sig and cached_sig == verdict.get("sig") and not force:
-                return _reply(200, {"cve_id": cve_id, "explanation": cached,
-                                    "cached": True, "stored": True,
+            if cached and cached_sig and cached_sig == sig and not force:
+                return _reply(200, {"status": "done", "cve_id": cve_id,
+                                    "explanation": cached,
+                                    "cached": True, "stored": True, "stale": False,
                                     "explained_at": verdict.get("explained_at")})
             # force=1 is a person asking for a fresh answer over a stored one.
             # It is honoured only when a stored one exists to replace, so it
             # cannot be used to make the cache pointless by always sending it.
 
+            effective_timeout = min(_as_int(cfg.get("request_timeout"), EXPLAIN_TIMEOUT),
+                                    EXPLAIN_TIMEOUT)
+            effective_timeout = max(10, effective_timeout)
+            mode, job, kv_backed = self._claim_or_attach_job(
+                service, cve_id, sig, force, effective_timeout)
+
+            if mode == "attached":
+                payload = _job_reply_payload(job)
+                payload["deduplicated"] = True
+                return _reply(202, payload)
+            if mode == "done":
+                return _reply(200, _job_reply_payload(job))
+
             secret = ai_settings.read_secret(service)
-            answer = ai_config.explain_finding(
-                cfg["endpoint_url"], cfg["auth_type"], cfg["username"], secret,
-                cfg["model"], cfg["verify_tls"] == "1",
-                min(int(cfg["request_timeout"]), EXPLAIN_TIMEOUT),
-                verdict, SYSTEM_PROMPT_EXPLAIN, EXPLAIN_MAX_TOKENS)
+            done_event = threading.Event()
+            result_box: dict = {}
+            worker = threading.Thread(
+                target=self._run_explain_job,
+                args=(request, cfg, secret, verdict, job, effective_timeout,
+                      kv_backed, done_event, result_box),
+                daemon=True,
+            )
+            worker.start()
+
+            wait_secs = float(getattr(self, "INLINE_WAIT_SECONDS", INLINE_WAIT_SECONDS) or 0)
+            if wait_secs > 0:
+                done_event.wait(timeout=wait_secs)
+
+            if done_event.is_set() and "reply" in result_box:
+                return result_box["reply"]
+
+            payload = _job_reply_payload(job)
+            payload["deduplicated"] = False
+            return _reply(202, payload)
+        except PermissionError as exc:
+            return _reply(401, {"error": str(exc), "error_kind": "denied"})
+        except Exception as exc:
+            _log("unhandled error: %s" % exc)
+            return _reply(500, {"error": "the explanation could not be produced",
+                                "error_kind": "internal"})
+
+    def _read_job_kv(self, jobs_kv, dedupe_key: str):
+        rows = list(jobs_kv.query(**{"query": json.dumps({"_key": dedupe_key})}))
+        return rows[0] if rows else None
+
+    def _write_job_state(self, service, job: dict, kv_backed: bool) -> None:
+        key = job["_key"]
+        clean = {k: v for k, v in job.items() if k == "_key" or not k.startswith("_")}
+        if not kv_backed:
+            with _FALLBACK_LOCK:
+                existing = _FALLBACK_JOBS.get(key)
+                if existing is None or existing.get("job_id") == clean.get("job_id"):
+                    _FALLBACK_JOBS[key] = dict(clean)
+            return
+        try:
+            jobs_kv = service.kvstore[JOBS_COLLECTION].data
+            existing = self._read_job_kv(jobs_kv, key)
+            if existing is not None and existing.get("job_id") != clean.get("job_id"):
+                return
+            jobs_kv.batch_save(clean)
+        except Exception as exc:
+            self._log("could not update explain job %s: %s" % (clean.get("job_id"), exc))
+
+    def _claim_or_attach_job(self, service, cve_id: str, sig: str,
+                             force: bool, timeout: int):
+        dedupe_key = _dedupe_key(cve_id, sig)
+        now = int(time.time())
+        new_job = {
+            "_key": dedupe_key,
+            "job_id": "%s-%s" % (dedupe_key, uuid.uuid4().hex[:12]),
+            "cve_id": cve_id,
+            "sig": sig,
+            "status": "running",
+            "force": "1" if force else "0",
+            "started_at": now,
+            "updated_at": now,
+            "expires_at": now + timeout + JOB_STALE_GRACE,
+        }
+
+        try:
+            jobs_kv = service.kvstore[JOBS_COLLECTION].data
+        except Exception as exc:
+            if _is_not_found(exc):
+                return self._claim_fallback_job(new_job, force, now)
+            raise
+
+        for _ in range(2):
+            try:
+                jobs_kv.insert(new_job)
+                return "owner", new_job, True
+            except Exception as exc:
+                if _is_not_found(exc):
+                    self._log("collection %s not found; using process-local job store"
+                              % JOBS_COLLECTION)
+                    return self._claim_fallback_job(new_job, force, now)
+                if not _is_conflict(exc):
+                    raise
+                existing = self._read_job_kv(jobs_kv, dedupe_key)
+                if existing is None:
+                    continue
+                ex_status = str(existing.get("status") or "")
+                ex_exp = _as_int(existing.get("expires_at"), 0)
+                if ex_status == "running" and ex_exp > now:
+                    return "attached", existing, True
+                if (ex_status == "done" and not force and ex_exp > now
+                        and existing.get("sig") == sig
+                        and existing.get("explanation")
+                        and not _as_bool(existing.get("stale"), False)):
+                    return "done", existing, True
+                try:
+                    jobs_kv.delete_by_id(dedupe_key)
+                except Exception as del_exc:
+                    if not _is_not_found(del_exc):
+                        raise
+
+        existing = self._read_job_kv(jobs_kv, dedupe_key)
+        if existing is not None:
+            if str(existing.get("status") or "") == "done" and not force:
+                return "done", existing, True
+            return "attached", existing, True
+        jobs_kv.insert(new_job)
+        return "owner", new_job, True
+
+    def _claim_fallback_job(self, new_job: dict, force: bool, now: int):
+        key = new_job["_key"]
+        with _FALLBACK_LOCK:
+            existing = _FALLBACK_JOBS.get(key)
+            if existing is not None:
+                ex_status = str(existing.get("status") or "")
+                ex_exp = _as_int(existing.get("expires_at"), 0)
+                if ex_status == "running" and ex_exp > now:
+                    return "attached", dict(existing), False
+                if (ex_status == "done" and not force and ex_exp > now
+                        and existing.get("sig") == new_job.get("sig")
+                        and existing.get("explanation")
+                        and not _as_bool(existing.get("stale"), False)):
+                    return "done", dict(existing), False
+            _FALLBACK_JOBS[key] = dict(new_job)
+            return "owner", new_job, False
+
+    def _poll_job(self, service, job_id: str) -> dict:
+        dedupe_key = job_id.split("-", 1)[0]
+        now = int(time.time())
+        kv_backed = True
+        job = None
+        try:
+            jobs_kv = service.kvstore[JOBS_COLLECTION].data
+            job = self._read_job_kv(jobs_kv, dedupe_key)
+        except Exception as exc:
+            if _is_not_found(exc):
+                kv_backed = False
+                with _FALLBACK_LOCK:
+                    raw = _FALLBACK_JOBS.get(dedupe_key)
+                    job = dict(raw) if raw is not None else None
+            else:
+                raise
+
+        if not job:
+            return _reply(404, {"status": "not_found",
+                                "error": "explanation job not found or expired",
+                                "error_kind": "not_found"})
+
+        state = str(job.get("status") or "running")
+        if state == "running":
+            if _as_int(job.get("expires_at"), 0) <= now:
+                failed = dict(job)
+                failed["status"] = "failed"
+                failed["error_kind"] = "timeout"
+                failed["error"] = (
+                    "the explanation job timed out before finishing; try again"
+                )
+                failed["updated_at"] = now
+                failed["expires_at"] = now + JOB_RESULT_TTL
+                self._write_job_state(service, failed, kv_backed)
+                return _reply(200, _job_reply_payload(failed))
+            return _reply(202, _job_reply_payload(job))
+
+        return _reply(200, _job_reply_payload(job))
+
+    def _run_explain_job(self, request, cfg: dict, secret: str, verdict: dict,
+                         job: dict, effective_timeout: int, kv_backed: bool,
+                         done_event: threading.Event, result_box: dict) -> None:
+        cve_id = str(job.get("cve_id") or "")
+        verdict_sig = str(verdict.get("sig") or "")
+        worker_service = None
+        try:
+            with self._worker_sem:
+                answer = ai_config.explain_finding(
+                    cfg["endpoint_url"], cfg["auth_type"], cfg["username"], secret,
+                    cfg["model"], cfg["verify_tls"] == "1",
+                    effective_timeout, verdict, SYSTEM_PROMPT_EXPLAIN,
+                    EXPLAIN_MAX_TOKENS)
+            worker_service = self._system_service(request)
+            now = int(time.time())
             if not answer.get("ok"):
                 # The detail goes to the log, not to the browser. _http's prose
                 # names the endpoint URL and its TLS posture on purpose, which
                 # is right for an admin reading a test result and wrong for a
                 # reply to whoever clicked a button on a dashboard.
-                _log("endpoint call failed for %s: %s"
-                     % (cve_id, answer.get("error", "unknown")))
-                return _reply(502, {"error": "the model endpoint did not answer; "
-                                             "an administrator can see why in "
-                                             "riskability_ai_explain.log"})
+                raw_err = answer.get("error", "unknown")
+                self._log("endpoint call failed for %s: %s" % (cve_id, raw_err))
+                error_kind, safe_msg, http_status = _classify_model_error(raw_err)
+                failed_job = dict(job)
+                failed_job.update({
+                    "status": "failed",
+                    "error_kind": error_kind,
+                    "error": safe_msg,
+                    "latency_ms": _as_int(answer.get("latency_ms"), 0),
+                    "updated_at": now,
+                    "expires_at": now + JOB_RESULT_TTL,
+                })
+                self._write_job_state(worker_service, failed_job, kv_backed)
+                result_box["reply"] = _reply(http_status, _job_reply_payload(failed_job))
+                return
 
-            _log("explained %s in %sms" % (cve_id, answer.get("latency_ms", 0)))
+            self._log("explained %s in %sms" % (cve_id, answer.get("latency_ms", 0)))
             text = answer["text"]
+            stale = False
+            cached_ok = False
+            explained_at = int(time.time())
+
             # Re-read before writing, and abandon the write if the verdict
             # moved. batch_save REPLACES a document by _key, and the model
             # call above can take minutes, so writing back the copy read
@@ -244,28 +600,30 @@ class AIExplainHandler(PersistentServerConnectionApplication):
             # tier, and the expansion search would then serve the old tier to
             # every host in the fleet.
             try:
+                kv = worker_service.kvstore[VERDICTS_COLLECTION].data
                 fresh = list(kv.query(**{"query": json.dumps({"cve_id": cve_id})}))
                 current = fresh[0] if fresh else None
                 if not current or not current.get("_key"):
-                    raise RuntimeError("verdict disappeared while explaining")
-                if current.get("sig") != verdict.get("sig"):
+                    stale = True
+                    cached_ok = False
+                elif str(current.get("sig") or "") != verdict_sig:
                     # Re-analysed under us. The explanation describes inputs
                     # that no longer apply, so it is returned to the person who
                     # asked and deliberately not cached for anyone else.
-                    return _reply(200, {"cve_id": cve_id, "explanation": text,
-                                        "cached": False, "stale": True,
-                                        "latency_ms": answer.get("latency_ms", 0)})
-                doc = {k: v for k, v in current.items()
-                       if k == "_key" or not k.startswith("_")}
-                doc["explanation"] = text
-                doc["explanation_sig"] = current.get("sig") or ""
-                doc["explained_at"] = int(time.time())
-                # Written with the system token when splunkd passed one. The
-                # collection is admin-write, so the caller's own session would
-                # be refused for every analyst and the answer would never be
-                # shared: the next reader would pay for the same model call.
-                service.kvstore[VERDICTS_COLLECTION].data.batch_save(doc)
-                cached_ok = True
+                    stale = True
+                    cached_ok = False
+                else:
+                    doc = {k: v for k, v in current.items()
+                           if k == "_key" or not k.startswith("_")}
+                    doc["explanation"] = text
+                    doc["explanation_sig"] = current.get("sig") or ""
+                    doc["explained_at"] = explained_at
+                    # Written with the system token when splunkd passed one. The
+                    # collection is admin-write, so the caller's own session would
+                    # be refused for every analyst and the answer would never be
+                    # shared: the next reader would pay for the same model call.
+                    kv.batch_save(doc)
+                    cached_ok = True
             except Exception as exc:
                 # Worth returning the answer anyway, but NOT worth pretending
                 # it was stored. A permanent denial (the verdict collection is
@@ -276,15 +634,42 @@ class AIExplainHandler(PersistentServerConnectionApplication):
                 self._log("explanation for %s could not be cached: %s"
                           % (cve_id, exc))
                 cached_ok = False
-            return _reply(200, {"cve_id": cve_id, "explanation": text,
-                                "cached": False, "stored": cached_ok,
-                                "explained_at": int(time.time()),
-                                "latency_ms": answer.get("latency_ms", 0)})
-        except PermissionError as exc:
-            return _reply(401, {"error": str(exc)})
+
+            done_job = dict(job)
+            done_job.update({
+                "status": "done",
+                "explanation": text,
+                "cached": False,
+                "stored": cached_ok,
+                "stale": stale,
+                "explained_at": explained_at,
+                "latency_ms": _as_int(answer.get("latency_ms"), 0),
+                "updated_at": int(time.time()),
+                "expires_at": int(time.time()) + JOB_RESULT_TTL,
+            })
+            self._write_job_state(worker_service, done_job, kv_backed)
+            result_box["reply"] = _reply(200, _job_reply_payload(done_job))
         except Exception as exc:
-            _log("unhandled error: %s" % exc)
-            return _reply(500, {"error": "the explanation could not be produced"})
+            self._log("worker error for %s: %s" % (cve_id, exc))
+            now = int(time.time())
+            failed_job = dict(job)
+            failed_job.update({
+                "status": "failed",
+                "error_kind": "internal",
+                "error": "the explanation could not be produced",
+                "latency_ms": 0,
+                "updated_at": now,
+                "expires_at": now + JOB_RESULT_TTL,
+            })
+            try:
+                if worker_service is None:
+                    worker_service = self._system_service(request)
+                self._write_job_state(worker_service, failed_job, kv_backed)
+            except Exception:
+                pass
+            result_box["reply"] = _reply(500, _job_reply_payload(failed_job))
+        finally:
+            done_event.set()
 
     def _system_service(self, request):
         """System auth when splunkd passed it (restmap passSystemAuth), the

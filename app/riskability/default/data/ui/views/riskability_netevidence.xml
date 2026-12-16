@@ -9,14 +9,14 @@
        search token cannot be conditional: the panels are malformed until the
        token exists at all. -->
   <init>
-    <set token="grade_filter">observed_grade=*</set>
+    <set token="grade_filter">all</set>
     <set token="grade_label"></set>
   </init>
 
   <row>
     <panel>
       <html>
-        <div class="rk-status rk-warn" style="margin:0 0 4px;">
+        <div class="rk-status rk-warn rk-help-note" style="margin:0 0 4px;">
           <b>Silence here is not safety.</b>
           <span>A firewall logs a flow that happened. A permitted rule nobody has
           used yet produces no log line at all, so this evidence under-reports by
@@ -32,12 +32,16 @@
   <fieldset submitButton="false">
     <input type="dropdown" token="grade_filter" searchWhenChanged="true">
       <label>Grade</label>
-      <choice value="observed_grade=*">All grades</choice>
-      <choice value="observed_grade=&quot;confirmed observed&quot;">Confirmed observed</choice>
-      <choice value="observed_grade=&quot;historically observed&quot;">Historically observed</choice>
-      <choice value="observed_grade=&quot;not observed&quot;">Not observed</choice>
-      <choice value="observed_grade=&quot;unknown&quot;">Unknown</choice>
-      <default>observed_grade=*</default>
+      <!-- Bare data values mapped to fixed predicates in SPL (never raw SPL
+           expressions). Legacy inbound values (observed_grade=...) are also
+           accepted in SPL for link compatibility. -->
+      <choice value="all">All grades</choice>
+      <choice value="confirmed observed">Confirmed observed</choice>
+      <choice value="historically observed">Historically observed</choice>
+      <choice value="not observed">Not observed</choice>
+      <choice value="unknown">Unknown</choice>
+      <default>all</default>
+      <initialValue>all</initialValue>
       <change>
         <set token="grade_label">$label$</set>
       </change>
@@ -57,7 +61,8 @@
           <!-- Read from the ledger the assess job wrote, never recomputed here.
                Exactly one place in the app decides a grade. -->
           <query>| inputlookup riskability_netevidence_lookup
-| search hostname=$host_filter|s$
+| eval rk_hq = trim($host_filter|s$), rk_hany = if(rk_hq="" OR rk_hq="*", 1, 0)
+| search rk_hany=1 OR hostname=$host_filter|s$
 | stats count BY observed_grade
 | eval rk_order = case(observed_grade=="confirmed observed", 0,
     observed_grade=="historically observed", 1,
@@ -84,7 +89,8 @@
              the chart read "-erved" and "-nown". -->
         <option name="height">300</option>
         <drilldown>
-          <set token="grade_filter">observed_grade="$row.observed_grade$"</set>
+          <set token="form.grade_filter">$row.observed_grade$</set>
+          <set token="grade_filter">$row.observed_grade$</set>
           <set token="grade_label">$row.observed_grade$</set>
         </drilldown>
       </viz>
@@ -99,7 +105,8 @@
                inferred from the grades. A fleet that is entirely "no firewall
                data" is a configuration fact, not a finding. -->
           <query>| inputlookup riskability_netevidence_lookup
-| search hostname=$host_filter|s$
+| eval rk_hq = trim($host_filter|s$), rk_hany = if(rk_hq="" OR rk_hq="*", 1, 0)
+| search rk_hany=1 OR hostname=$host_filter|s$
 | stats count AS "Host and port rows", dc(hostname) AS Hosts BY coverage_state
 | rename coverage_state AS "Coverage state"
 | eval "What it means" = case(
@@ -129,7 +136,16 @@
       <viz type="riskability.riskability_grid">
         <search>
           <query>| inputlookup riskability_netevidence_lookup
-| search hostname=$host_filter|s$ $grade_filter$
+| eval rk_hq = trim($host_filter|s$), rk_hany = if(rk_hq="" OR rk_hq="*", 1, 0)
+| search rk_hany=1 OR hostname=$host_filter|s$
+| eval rk_grade_want = trim($grade_filter|s$)
+| where case(
+    rk_grade_want IN ("all", "*", "", "observed_grade=*"), true(),
+    rk_grade_want IN ("confirmed observed", "observed_grade=\"confirmed observed\""), observed_grade == "confirmed observed",
+    rk_grade_want IN ("historically observed", "observed_grade=\"historically observed\""), observed_grade == "historically observed",
+    rk_grade_want IN ("not observed", "observed_grade=\"not observed\""), observed_grade == "not observed",
+    rk_grade_want IN ("unknown", "observed_grade=\"unknown\""), observed_grade == "unknown",
+    1=1, false())
 | eval rk_order = case(observed_grade=="confirmed observed", 0,
     observed_grade=="historically observed", 1,
     observed_grade=="not observed", 2, 1=1, 3)
@@ -160,7 +176,7 @@
     <panel>
       <title>Where the app refused to name a host</title>
       <html>
-        <div class="rk-status rk-warn" style="margin:0 0 6px;">
+        <div class="rk-status rk-warn rk-help-note" style="margin:0 0 6px;">
           <b>An address is only a host's for as long as something observed it holding one.</b>
           <span>These rows had a permitted flow to an address the inventory could not
           tie to exactly one machine at the moment it was logged, so the flow is
@@ -172,7 +188,8 @@
       <viz type="riskability.riskability_grid">
         <search>
           <query>| inputlookup riskability_netevidence_lookup
-| search hostname=$host_filter|s$
+| eval rk_hq = trim($host_filter|s$), rk_hany = if(rk_hq="" OR rk_hq="*", 1, 0)
+| search rk_hany=1 OR hostname=$host_filter|s$
 | where identity_state!="resolved"
 | stats count AS Rows, values(hostname) AS Hosts BY identity_state
 | eval "What it means" = case(
@@ -203,7 +220,7 @@
     <panel>
       <title>Address coverage, and whether the collector could report it</title>
       <html>
-        <div class="rk-status rk-warn" style="margin:0 0 6px;">
+        <div class="rk-status rk-warn rk-help-note" style="margin:0 0 6px;">
           <b>No row for a host means never assessed, not "holds no addresses".</b>
           <span>A host showing zero addresses may sit on a segment nothing logs, or
           every one of its listeners may bind a wildcard, which the bind-derived
@@ -216,7 +233,8 @@
       <viz type="riskability.riskability_grid">
         <search>
           <query>| inputlookup riskability_hostaddr_hoststate_lookup
-| search hostname=$host_filter|s$
+| eval rk_hq = trim($host_filter|s$), rk_hany = if(rk_hq="" OR rk_hq="*", 1, 0)
+| search rk_hany=1 OR hostname=$host_filter|s$
 | eval "Identity stable" = if(contested_addresses > 0,
     "no, " . contested_addresses . " address(es) claimed by another host", "yes")
 | rename hostname AS Host, addresses AS Addresses, ipv4_addresses AS IPv4,
@@ -241,7 +259,7 @@
     <panel>
       <title>What to do with a grade</title>
       <html>
-        <div class="rk-status" style="margin:0;">
+        <div class="rk-status rk-help-note" style="margin:0;">
           <b>Read a grade as a question about the finding, not a verdict on the host.</b>
           <span><i>Confirmed observed</i> means a permitted flow from a declared
           entry point reached this address and port recently: treat the finding

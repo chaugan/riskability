@@ -10,6 +10,7 @@ source "$ROOT/docker/.env"
 # The downloadable feed builder is a build artefact, not a checked-in file, so
 # build it before syncing or the admin page offers a download that is missing.
 "$ROOT/tools/make-feedbuilder.sh"
+python3 "$ROOT/tools/make-source-kit.py"
 "$ROOT/tools/build-viz.sh"
 
 # All four packages the repository ships. TA-riskability-ai joined in 1.3.0,

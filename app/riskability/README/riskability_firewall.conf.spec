@@ -38,9 +38,10 @@ action_allowed = <string>
 datamodel = <string>
 dm_object = <string>
 * Data model mode only. The model and the dataset within it. Defaults to
-  the CIM Network_Traffic model and its All_Traffic dataset. The model must
-  be accelerated: tstats runs with summariesonly=true, so an unaccelerated
-  model yields no edges rather than a slow search.
+  the CIM Network_Traffic model and its All_Traffic dataset. Enable acceleration.
+  Snapshot collection and admin probes use summariesonly=true. Incremental
+  capture includes unsummarized time within each bounded interval and
+  compares counts with summaries-only results on Firewall capacity.
 
 dm_src_field = <Object.field>
 dm_dest_field = <Object.field>
@@ -54,6 +55,31 @@ dm_action_field = <Object.field>
 dm_where = <string>
 * Data model mode only. Optional extra tstats WHERE terms, for example
   All_Traffic.dvc="edge-fw-1". A filter, not a search.
+
+collection_mode = snapshot | incremental
+* How permitted edges are collected across the lookback window.
+  "snapshot" runs a single search over the lookback window on each scheduled
+  run, preserving existing single-instance and small-to-medium installations.
+  "incremental" collects hourly partitions into a dedicated summary index and
+  rebuilds the lookback view from those partitions so large enterprise firewall
+  volumes stay within per-run search budgets. Default snapshot.
+
+lookback_days = 1 | 3 | 7 | 14 | 30 | 60 | 90
+* Number of days of permitted-flow history retained in the edge graph.
+  Allowed values: 1, 3, 7, 14, 30, 60, or 90. Default 30.
+
+summary_index = <string>
+* Incremental mode only. Strictly literal lowercase Splunk index name
+  (lowercase letters, digits, underscores, or hyphens; starting with a letter
+  or digit; no wildcards) used exclusively for hourly firewall edge partitions.
+  Must exist on the indexing tier with retention at least as long as
+  lookback_days, and must not overlap the source firewall index.
+  Default riskability_firewall_summary.
+
+repair_hours = <integer>
+* Incremental mode only. Whole number of recent completed hours (1 to 48)
+  re-evaluated on each scheduled run to absorb late-arriving firewall events
+  and delayed data model acceleration summaries. Default 2.
 
 entry_points = <text>
 * One per line:  cidr | name | pressure.  A bare address is /32 or /128.

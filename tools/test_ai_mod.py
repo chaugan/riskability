@@ -276,6 +276,12 @@ def test_verdict_sig():
             "epss": "0.12345", "cvss_score": "7.5", "title": "Some flaw"}
     a, b = sig(base), sig(dict(base))
     check("deterministic", a == b)
+    for field in ("process_version", "version_match", "worst_asset", "exposure_zone", "permitted_traffic"):
+        check(field + " invalidates old reasoning", sig(dict(base, **{field:"new"})) != a)
+    for days in (-1, 0, 5, 6, 7, 8):
+        hit = {"sig": a, "analysed_at": 1000000-days*86400}
+        check("renewal at day %d" % days,
+              ai_config.reusable_verdict(hit, a, 1000000) == (0 <= days < 6))
     # Version 2 bands EPSS rather than excluding it. Two values inside one
     # band must still agree: that is what keeps the SPL and Python writers
     # from drifting on float formatting, which is why EPSS was excluded
@@ -529,11 +535,11 @@ def main():
     finally:
         bad.stop()
 
-    # --- the overview view's ACL heals from the switch on every admin visit ----
+    # --- only settings writes may synchronize the view ACL ----
     rest_src = open(os.path.join(ROOT, "app", "riskability", "bin", "riskability_ai_rest.py")).read()
     get_body = rest_src.split("def _get(self, request):", 1)[1].split("def _post", 1)[0]
-    check("settings GET re-asserts the overview ACL from the switch",
-          "self._heal_mirror(service, current)" in get_body)
+    check("settings GET reports discrepancies without writing ACLs",
+          "view_sync_pending" in get_body and "_mirror_enabled(" not in get_body)
     check("the view ACL is addressed by an absolute path (a relative one is namespaced twice by splunklib and 404s)",
           '"servicesNS/nobody/riskability/data/ui/views/riskability_ai' not in rest_src
           and rest_src.count('"/servicesNS/nobody/riskability/data/ui/views/riskability_ai') >= 2)
@@ -541,8 +547,8 @@ def main():
     check("the ACL fields travel as the request body (splunklib eats owner/sharing as kwargs)",
           'body={"perms.read"' in mirror_src and '"sharing": "app"' in mirror_src
           and '"owner": "nobody", "app": "riskability", "sharing": "app"})' not in mirror_src)
-    check("the heal calls the same mirror the save uses",
-          "self._mirror_enabled(service, enabled)" in rest_src.split("def _heal_mirror", 1)[1].split("def _get", 1)[0])
+    check("saving settings synchronizes page permissions",
+          "self._mirror_enabled(service, enabled)" in rest_src.split("def _set(", 1)[1])
 
     # --- the page works for the roles it opens to -----------------------------
     restmap = open(os.path.join(ROOT, "app", "riskability", "default", "restmap.conf")).read()

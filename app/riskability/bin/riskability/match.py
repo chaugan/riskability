@@ -364,6 +364,10 @@ def finding_key(component: dict, vulnerability_id: str) -> str:
         primary_path(component),
         vulnerability_id,
     ]
+    # Preserve all native keys. When a collector distinguishes installations
+    # without distinct paths, keep its stable installation ID as another part.
+    if component.get("installation_id"):
+        parts.append(str(component["installation_id"]))
     return hashlib.sha1("\x1f".join(parts).encode("utf-8")).hexdigest()[:20]
 
 

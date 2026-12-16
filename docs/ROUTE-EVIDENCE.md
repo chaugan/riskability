@@ -1,31 +1,20 @@
 # Observed permitted traffic evidence
 
-## What this document is
+## Reading network evidence
 
-Riskability decides today whether a vulnerable thing is exposed by looking at
-how its process bound a socket. A wildcard bind reads as *answers any address*,
-and the app has been willing to turn that into an exposure zone called
-`internet-facing`.
+A wildcard listener tells you how a process bound its socket. A firewall
+observation records traffic that an enforcement point allowed during the
+selected window. Those facts answer different questions. Neither establishes
+that a service responded or that someone obtained access.
 
-That label asserts something the collector cannot observe. swinv runs **on** the
-host. From there it cannot see NAT, a firewall rule, a security group, a reverse
-proxy or a load balancer. A wildcard bind on a machine with no route to anything
-is reported the same way as a wildcard bind on a machine sitting on a public
-address, because from inside the host the two are identical. Exposure in a real
-estate is usually several security layers stacked on top of each other, and the
-socket is only the innermost one.
+**Network evidence** grades the observations for a host and port. **Routes**
+helps review related observations across hosts or subnets. The separate
+[service check](#how-service-evidence-changes-priority) can raise the priority
+of a finding when the traffic matches the installed software and its listener.
+Missing observations never lower priority.
 
-Firewall logs record exactly the layer the host collector cannot see. This
-document describes what the app does with them, and it spends most of its length
-on what that does **not** entitle anyone to conclude, because the ways this
-feature can mislead are more interesting than the ways it can help.
-
-The feature is additive. A site with no firewall data behaves exactly as it did
-before. This change set produces the evidence and exposes it; it moves no
-scoring weight, and whether the evidence should ever influence ordering is a
-separate decision for a later commit.
-
----
+[Configure collection and check coverage](enterprise-deployment.md) ·
+[Review the map and subnet checks](#routes-and-subnet-checks)
 
 ## What a permitted edge is, and what it proves
 
@@ -305,12 +294,9 @@ its IP address, its MAC set or its whole interface inventory produces no delta
 entry and no warning at all.
 
 So the interval this app holds is an **observation bound**, and the app calls it
-that rather than calling it a lease. The host certainly held the address between
-the first and the last scan that saw it, and it probably held it for some
-unknown time either side. On a nightly scan the hole at each end is a day wide,
-which is far wider than a DHCP lease. Tightening the window means scanning more
-often, and no interval a site can afford makes the join safe on its own. The
-window narrows the hole. It does not close it.
+that rather than calling it a lease. An address seen on two scans may have changed hands between them.
+More frequent scans narrow that uncertainty. Compare address history with
+lease or asset records when a decision depends on ownership.
 
 Because the bound is an observation and not a fact, the resolver's tolerance
 defaults to **zero**. Widening a claim window is the caller asserting that an
@@ -355,28 +341,13 @@ means another host may have held it unseen. A claim with no readable bound
 counts its host as a claimant and never as a holder, so an unreadable record can
 only ever push the answer towards a refusal.
 
-### Where the addresses come from, and why that is narrow on purpose
+### Where the addresses come from
 
-The join needs to know which addresses a host holds. As things stand the
-collector does not tell this app.
-
-swinv records `host.ipv4` and `host.ipv6`, documented as the non-loopback
-addresses of interfaces that are up. Those fields reach its JSON report, its
-CycloneDX output and its HTML report. **They are on none of its NDJSON records,
-and NDJSON is the only thing this app ingests.** No `ipv4`, `ipv6`, `macs` or
-`interfaces` key exists on any NDJSON record type.
-
-So the honest source today is the bind address of a listening socket. A process
-bound to a **specific** address proves the host holds that address, which is a
-sound inference and a narrow one: it sees only addresses something is listening
-on, so a host with no specific binds contributes nothing and is reported as
-having no known addresses rather than as having none. The source is a macro,
-`riskability_host_addresses`, so that when the collector puts host addresses on
-the heartbeat a site replaces one definition and nothing downstream changes. A
-site with authoritative address records from a CMDB, a DHCP server or DNS, which
-are systems that **do** hold first-seen and last-seen, has better identity data
-than either of these two apps can produce, and pointing that macro at them makes
-every guard above stronger.
+The native `riskability_host_addresses` macro uses specific listener binds.
+A host with only wildcard listeners can therefore have no known addresses.
+Published address records from [other collectors](data-sources.md) can supply
+additional claims, including their validity intervals. Inspect provenance,
+observation gaps and overlapping claims before relying on host attribution.
 
 Three exclusions in the default definition are identity guards rather than
 tidiness:
@@ -391,230 +362,79 @@ tidiness:
 
 ---
 
-## What a site has to configure
+## Configure the source
 
-Two macros, edited in `local/macros.conf`. Both ship resolving to nothing, and
-until at least the first is wired up the feature grades everything `unknown` and
-changes no number anywhere.
+Use **Administration → Firewall data source**. The scheduled collector reads
+`riskability_firewall.conf`. Sites with custom legacy macros should migrate the
+mapping to these settings or normalize the data upstream. Choose the permitted
+action, map both addresses, destination port and protocol, and verify the
+time range. Configure entry networks for the entry map. Without an entry
+network, the ledger cannot establish a negative observation from that network.
 
-Both are called with **no leading pipe**, at the start of a search. The shipped
-stub and a real `index=...` definition both parse that way, and neither parses
-with a pipe in front of it.
+The default lookback is 30 days. Freshness is a separate threshold. The
+packaged values are seven days for fresh observations and two days for a
+stale feed. Check the lookback, the age of the newest event and the last
+successful publication separately. See [collection and recovery](enterprise-deployment.md)
+for incremental summaries, accelerated CIM coverage and storage limits.
 
-### The edge macro
+## Routes and subnet checks
 
-`riskability_fw_edges` supplies the unique permitted edges:
+The map groups observed connections from entry networks and places each host
+at its shortest displayed distance. The scheduled walk covers up to ten hops.
+Its sample retains up to 2,000 route summaries with up to eight onward
+connections per branch. Display caps and view filters can hide observations.
+Use the inventory search or subnet check for questions outside the map.
 
-```
-[riskability_fw_edges]
-definition = index=firewall action=allowed \
-| stats count AS sessions, min(_time) AS edge_first_seen, \
-    max(_time) AS edge_last_seen BY src_ip, dest_ip, port
-```
+**Build route** supports up to 12 connections. Start with a host or entry
+network, add hosts in order and select any port or a specific port per host
+connection. You can also paste an ordered list. A missing observation stays
+visible as a gap. Saved selections belong to the current browser and user.
 
-The field contract is seven fields, all required except `protocol`:
+For a whole destination network, enter a CIDR with host bits cleared in
+**Subnet or IP** and select **Use whole subnet**. The final check counts
+distinct destination IPs observed directly from the last source across all
+ports. Earlier port selections still apply. The last connection can contribute
+at most one hop to the listener requirement.
 
-| Field | What it is |
-|---|---|
-| `src_ip` | Source address of the permitted flow |
-| `dest_ip` | Destination address |
-| `port` | Destination port, numeric |
-| `protocol` | `tcp` or `udp`. Omit it and the match ignores protocol, which is recorded on the evidence row rather than assumed away |
-| `sessions` | How many flows were permitted |
-| `edge_first_seen` | Epoch of the earliest permitted flow on this edge |
-| `edge_last_seen` | Epoch of the latest |
+**Subnet check** compares two non-overlapping networks or IPs over a window
+within the configured lookback. The default limit is ten hops, adjustable
+from 1 to 16. The result groups destination addresses by shortest qualifying
+distance. A hop is an observed IP pair. The check stops on first arrival in
+the target network and keeps separate interfaces distinct. It reads compact
+IP pairs independently of the displayed map. A partial result is a lower bound.
 
-The two timestamps are an addition to FW Route Explorer's shape and they are not
-optional. Without `edge_last_seen` there is no freshness, and without freshness
-every grade collapses to `unknown`, which is the shipped behaviour already and
-not worth scheduling a job for.
+**Open CVE on listener** can be optional, required on a minimum number of hops
+or required on every hop. Several qualifying CVEs on a single connection
+count once. A host listener must match the installed package version, binding,
+port and transport. Network exposure requires a network vector with high
+confidentiality or integrity impact and no recorded privilege, interaction or
+additional attack requirement. Local, adjacent, conditional and unrated findings
+do not qualify. Accepted findings can still be open. Current inventory does
+not establish which version was installed at the time of an older observation.
 
-The reduction belongs on the indexers, and it is the only part of this feature
-that touches raw firewall volume. A site with an accelerated data model over
-months of history supplies the same seven fields from a `tstats` variant
-instead: the contract is the shape of the output, not the way it was computed.
+**Review route findings** covers the highlighted connections and groups repeated
+findings with their matching hops and ports. Use **Service only** to limit
+review to the selected service. Inspect the time range and source coverage.
+Separate observations can occur in any order, and a quiet connection may
+simply have gone unused.
 
-### The entry point macro
+Administrators can grant `riskability_route_analyst` alongside existing search
+permissions for subnet checks. This grants access to the underlying IP pairs
+and timestamps. Account for that access when reviewing role assignments.
+The scheduled compact grade omits legacy per-entry arrays. Custom searches
+that require those fields can run `riskabilitywalk mode=grade max_hops=10 compact=false`
+on the port inventory, with additional processing and storage costs.
 
-`riskability_fw_entry_points` declares what counts as coming from outside.
-Evidence is only interesting relative to somewhere an attacker could plausibly
-start, and this app has no way to guess which of a site's ranges that is.
+## How service evidence changes priority
 
-| Field | What it is |
-|---|---|
-| `entry_cidr` | A CIDR, or a bare address, which is treated as a `/32` or `/128` |
-| `entry_name` | What to call it on screen |
-| `entry_scan_pressure` | `constant` or `occasional` |
+The host and port ledger supplies network context. The separate service job
+requires exact protocol, destination binding, host package and installed version.
+It checks both address ownership intervals for lateral flows. It records source
+zones independently, seeds a quiet baseline, and raises a first-observation or
+reappearance alert for qualifying open findings. A repeated event retains its
+transition timestamp so scheduled alert suppression can identify retries.
 
-`entry_scan_pressure` is the field that carries the boundary asymmetry.
-`constant` means unsolicited traffic arrives at this boundary continuously,
-which is true of the internet and of very little else. **Only a constant
-pressure entry point can produce a `not observed` grade**, because only there
-does the absence of an edge mean anything. Anything else, and anything unset,
-degrades to `unknown`.
-
-### The thresholds
-
-Four macros, each a number with an argument attached to it in the comment
-beside it rather than buried in a `case()`.
-
-| Macro | Ships as | What it decides |
-|---|---|---|
-| `riskability_fw_fresh_days` | 7 | Newer than this is `confirmed observed`; older drops to `historically observed` |
-| `riskability_fw_stale_days` | 2 | How old the newest edge in the whole feed may be before the data is declared stale and every negative collapses to `unknown` |
-| `riskability_fw_absence_days` | 30 | How long a confirmed path must have been unobserved before it reappearing counts as a regression rather than as ordinary quiet |
-| `riskability_fw_identity_grace_days` | 7 | Slack on each end of an address observation bound. An edge just outside a bound is unresolved, not a match and not a miss |
-
-None of the four is a safe default, and each comment says which way it
-misleads. Seven days for freshness is a compromise: too short and a genuinely
-permitted path that is merely quiet gets demoted every week, so the grade tracks
-traffic volume rather than policy; too long and a rule removed months ago still
-reads as confirmed.
-
-### What happens when a site configures neither macro
-
-Nothing changes, and that is the requirement rather than a consolation.
-
-Every finding grades `unknown`. No panel empties, no count moves, no priority
-shifts, and no page implies the fleet is quieter than it was yesterday. What a
-reader is owed at that point is the sentence "this is not configured", which is
-a different sentence from "no exposure found", and anywhere the two collapse
-into one empty table is a defect rather than a cosmetic problem.
-
-The half-configured case is worth stating separately, because it is the one a
-site can arrive at by accident. **Edges wired up, entry points forgotten**: with
-no entry point declared, nothing can be graded `not observed` at all, because
-"no permitted path from nowhere" is not a finding about the world. That site
-gets `unknown` everywhere rather than a fleet that quietly reports itself
-unexposed, and the same is true if the entry macro is broken rather than empty,
-because an edge is marked as coming from an entry point only by a positive
-match.
-
----
-
-## A ledger, not an attack path generator
-
-The artefact is a per host and per port evidence ledger, attached to findings.
-It is not a generated multi-step narrative of how somebody gets in.
-
-The reason is not squeamishness about presentation. It is that **permitted
-network edges are not exploitability edges.** A firewall log says a packet was
-allowed. Moving from one machine to the next after a compromise needs a
-privilege, a credential, a trust relationship, an unpatched service that
-actually answers, or a person who clicks something. A firewall records none of
-those and cannot record them. A chain of permitted edges rendered as an attack
-path takes evidence about packets and puts an exploitability badge on it, and
-the badge is the part that was never measured.
-
-The failure to avoid is specific: a path graph wearing an attack-path badge. It
-is convincing, it is easy to build once the edges exist, it produces exactly the
-kind of picture people screenshot for a steering committee, and its central
-claim is unmeasured. The objection was never that the first hop is wrong. The
-first hop is often the best-evidenced thing in the app. The objection is what
-happens to the meaning of the picture at hop two.
-
-That decision is enforced rather than described. Everything this app writes is
-**one hop**: a direct edge from a declared entry point to an address the host
-itself holds, which is the only claim it can make honestly. The second hop
-exists as an extension point, `riskability_fw_route_expand`, and it ships as a
-no-op, because the `hops` field on an evidence row has to mean something. A site
-that replaces that definition to append two-hop rows must mark them `hops = 2`,
-and must accept that it has left what the evidence supports.
-
-What the ledger does instead is boring and defensible. For a finding it says:
-this host, this port, this grade, this entry point, this many sessions, last
-seen at this time, this many hops, resolved to this host by this address inside
-this bound, or not resolved at all and here is why. A person reads that and
-draws their own conclusion about what it means for their estate, which is a
-thing they are qualified to do and the app is not.
-
-Two joins refuse rather than guess, and both refusals are worth knowing about:
-
-* **A finding scoped to a container is graded `unknown`.** A container's
-  published port is a host port, but nothing in this app records the mapping
-  between the two, so joining a container finding to a host port would attach
-  evidence about one listener to a finding about another.
-* **A package with no listening port on this host is graded `unknown`**, with
-  the reason that no permitted edge could name it, rather than being counted as
-  quiet.
-
-Where a package answers several ports, the **strongest** evidence is kept rather
-than the first or the weakest. Keeping the weakest would report a confirmed
-observed path as `unknown` purely because the same package also answers a quiet
-port, which is the under-claiming error this whole section is built around.
-
-### Exposure regression detection
-
-There is one derived signal that is cheap, needs no model, and is worth having:
-say when the world changed.
-
-A permitted route to a risky port from a sensitive entry point that is observed
-for the **first time**, or that **reappears after an absence longer than
-`riskability_fw_absence_days`**, is a change in the estate. Somebody added a
-rule, moved a host, published a service or restored a configuration from before
-a hardening exercise. That is worth an alert in a way that a static grade is
-not, because it has a cause and a date, and somebody can go and find out what
-happened.
-
-The absence threshold is deliberately much longer than the freshness one. A path
-that lapses to `historically observed` for a fortnight and comes back is a quiet
-service rather than a change in the world, and alerting on that trains people to
-ignore the alert that matters.
-
-Note the direction this signal fails in, which is the good one. It fires on
-appearance rather than on absence, so the under-claiming problem does not touch
-it: an edge that shows up is a positive observation, and the constant scan
-pressure at the boundary means a newly permitted internet-facing path shows up
-quickly. It says nothing when nothing changes, and it never argues that a path
-is safe.
-
----
-
-## The relationship to FW Route Explorer
-
-[FW Route Explorer](https://github.com/chaugan/Find-Route) is a separate Splunk
-app by the same author, installed as `fw_route_explorer`. It reduces a firewall
-index to unique permitted edges, runs a two-sided Dijkstra plus a budget-pruned
-depth-first search to find routes between an entry point and a destination, and
-renders the result as a tree. It is a network engineering tool, and it is good
-at a question Riskability does not ask.
-
-**Riskability does not depend on it, does not call it, and does not require it
-to be installed.** What the two share is the edge contract: the same reduction
-of a firewall index to unique permitted edges by `src_ip`, `dest_ip` and `port`,
-with the two timestamps added here because grading needs a clock. A site that
-already runs FW Route Explorer has done the reduction and points the edge macro
-at the same summary. A site that has never heard of it writes the three line
-reduction above and is finished.
-
-The separation is deliberate in both directions. Riskability must not require a
-second app to be installed to do vulnerability work, and FW Route Explorer must
-not inherit Riskability's constraints on what may be claimed about a route.
-Consuming a contract rather than an app is what keeps both true. If the contract
-ever needs to change, it changes in a macro the site owns rather than in a
-dependency the site has to upgrade.
-
----
-
-## What this change set does not do
-
-Stated plainly, so that none of it has to be discovered.
-
-* **It does not change any scoring weight.** The deterministic priority weights
-  are untouched. The evidence is produced and exposed, and whether it should
-  influence ordering is a separate change for the owner to approve.
-* **It does not replace the socket-binding exposure labels.** `reach_class`,
-  `reach_rank` and `exposure_zone` behave exactly as they did. The new evidence
-  sits beside them and is a different measurement of a different layer.
-* **It involves no model.** Nothing on this path makes an outbound call, and
-  nothing here reads or writes anything a model produced.
-* **It builds no attack paths**, for the reasons above, and the second hop ships
-  as a no-op rather than as a switch somebody might flip by accident.
-* **It asserts nothing about layer 7.** A permitted flow is not a response.
-* **It does not verify firewall rule bases.** It reads logs. A rule nobody has
-  exercised is invisible to it, permanently, by construction.
-* **It does not turn any escalation rule on.** A rule that names this evidence
-  ships `enabled = 0` like every other shipped rule, and fires only on the
-  `confirmed observed` grade, never on the absence of evidence. The rule
-  language, its allowlist and its guards are in
-  [docs/AI-ESCALATION.md](docs/AI-ESCALATION.md).
+The default [escalation rule](AI-ESCALATION.md) moves an eligible finding one
+tier toward P1. A wildcard alone establishes potential exposure. A permitted
+flow cannot prove that the application responded, a user authenticated or a
+compromise occurred. Missing logs never lower priority.

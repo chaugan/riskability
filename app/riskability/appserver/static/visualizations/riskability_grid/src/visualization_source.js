@@ -154,26 +154,57 @@ var ADVISORY_RE = new RegExp(
  * Anchor on the /app/<app> segment rather than chopping the last segment off.
  * Chopping assumed the URL always ends in a view name, so a trailing slash
  * made the view name itself the base and produced a 404. */
-function cveHref(id) {
+function appViewHref(tail) {
     var path = window.location.pathname;
-    // Not uppercased. A CVE id is case insensitive but GHSA-537c-gmf6-5ccf is
-    // not: the encyclopaedia matches the feed's own key, and upper-casing it
-    // turned every non-CVE link into a page with nothing on it.
-    var tail = '/riskability_cve?form.cve_tok=' + encodeURIComponent(id);
     var m = path.match(/^(.*\/app\/[^/]+)(?:\/|$)/);
     if (m) { return m[1] + tail; }
-    // No /app/<app> segment, which Splunk Web does not serve a dashboard from.
-    // Keep the whole path rather than guess which part of it was a view name.
     return path.replace(/\/+$/, '') + tail;
 }
 
+function isVerifiedAdvisory(id) {
+    return ADVISORY_RE.test(String(id === null || id === undefined ? '' : id).trim());
+}
+
+function isSingleHostname(v) {
+    var s = String(v === null || v === undefined ? '' : v).trim();
+    if (!s || s === '__fleet__' || s === '__meta') { return false; }
+    return !/[\s,;()]/.test(s);
+}
+
+function cveHref(id) {
+    // Not uppercased. A CVE id is case insensitive but GHSA-537c-gmf6-5ccf is
+    // not: the encyclopaedia matches the feed's own key, and upper-casing it
+    // turned every non-CVE link into a page with nothing on it.
+    return appViewHref('/riskability_cve?form.cve_tok=' + encodeURIComponent(id));
+}
+
+function cveFindingsHref(id) {
+    return appViewHref('/riskability_findings?form.cve_tok=' + encodeURIComponent(id) +
+        '&form.confidence_tok=*&form.host_tok=*&form.package_tok=*&form.path_tok=*' +
+        '&form.scope_tok=all&form.accepted_tok=hide');
+}
+
+function hostDetailHref(host) {
+    return appViewHref('/riskability_host?form.hostname=' + encodeURIComponent(host) +
+        '&form.conf_tok=high');
+}
+
+/* Evidence-strength palette for Confidence. Kept distinct from severity colours
+   so "high" confidence (strong package-record match) does not look like "high"
+   vulnerability severity. */
+var CONFIDENCE_COLOR = {
+    high: '#4a9fd8',
+    low: '#8f9aa6',
+    informational: '#6d7a88',
+};
+
 var VALUE_COLOR = {
-    critical: '#a4302a', high: '#dc4e41',
+    critical: '#ff7066', high: '#ffa569',
     medium: '#f8be34', moderate: '#f8be34',
     low: '#708794',
     informational: '#5c6773', unrated: '#5c6773', unknown: '#f8be34',
-    open: '#dc4e41', mitigated: '#53a051', removed: '#708794',
-    yes: '#dc4e41', true: '#dc4e41',
+    open: '#ff948b', mitigated: '#71d5ae', removed: '#708794',
+    yes: '#ff948b', true: '#ff948b',
     // Deliberately not a severity colour. An accepted risk is not less severe
     // than it was -- somebody decided to carry it -- so it reads as a state
     // somebody put it in rather than as a level on the same scale.
@@ -452,6 +483,7 @@ export default SplunkVisualizationBase.extend({
         bar.className = 'rk-grid-bar';
         var count = document.createElement('span');
         count.className = 'rk-grid-count';
+        count.setAttribute('aria-live', 'polite');
         bar.appendChild(count);
 
         var self = this;
@@ -484,12 +516,31 @@ export default SplunkVisualizationBase.extend({
         var hidden = String(this._opt(config, 'hideColumns') || '')
             .split(',').map(function (x) { return x.trim().toLowerCase(); })
             .filter(Boolean);
+        var detailCols = String(this._opt(config, 'detailColumns') || '')
+            .split(',').map(function (x) { return x.trim().toLowerCase(); })
+            .filter(Boolean);
+        var cveActionLinks = String(this._opt(config, 'cveActionLinks') || 'no') === 'yes';
+        var requireVerifiedId = String(this._opt(config, 'requireVerifiedId') || 'no') === 'yes';
+        var totalCountStr = String(this._opt(config, 'totalCount') || '').trim();
+        var totalCountNum = totalCountStr ? Number(totalCountStr.replace(/,/g, '')) : NaN;
+        var pageRangeStr = String(this._opt(config, 'pageRange') || '').trim();
+
+        var cveFieldIdx = -1;
+        var detailFieldDefs = [];
+        fields.forEach(function (f, i) {
+            var low = String(f.name).toLowerCase();
+            if (low === 'cve' || low === 'cve_id') { cveFieldIdx = i; }
+            if (detailCols.indexOf(low) !== -1) {
+                detailFieldDefs.push({ title: f.name, key: 'c' + i });
+            }
+        });
 
         // The exact floor is settled once the table exists and the holder can be
         // measured (_fitColumnFloor below); this is the starting estimate, and
         // it only has to be close.
-        var visibleCount = fields.filter(function (f, i) {
-            return hidden.indexOf(String(f.name).toLowerCase()) === -1;
+        var visibleCount = fields.filter(function (f) {
+            var low = String(f.name).toLowerCase();
+            return hidden.indexOf(low) === -1 && detailCols.indexOf(low) === -1;
         }).length;
         var floor = columnFloor(host.clientWidth - 2, visibleCount);
 
@@ -557,14 +608,24 @@ export default SplunkVisualizationBase.extend({
                 col.headerFilterFunc = '=';
             }
             if (numeric) { col.hozAlign = 'right'; }
-            if (hidden.indexOf(title.toLowerCase()) !== -1) { col.visible = false; }
-            if (fitContent.indexOf(title.toLowerCase()) !== -1) {
-                col.width = contentWidth(rows, i, title);
+            var lowTitle = String(title || '').toLowerCase();
+            if (hidden.indexOf(lowTitle) !== -1 || detailCols.indexOf(lowTitle) !== -1) {
+                col.visible = false;
+            }
+            if (fitContent.indexOf(lowTitle) !== -1) {
+                var cw = contentWidth(rows, i, title);
+                if (cveActionLinks && lowTitle === 'actions') { cw = Math.max(cw, 200); }
+                if (lowTitle === 'cve') { cw = Math.max(cw, 152); }
+                if (lowTitle === 'host') { cw = Math.min(360, cw + 58); }
+                col.width = cw;
                 col.widthGrow = 0;
                 col.widthShrink = 0;
                 col.minWidth = 0;
             } else if (fitContent.length) {
                 col.widthGrow = 1;
+                if (lowTitle === 'cve') { col.minWidth = Math.max(floor, 152); }
+            } else if (lowTitle === 'cve') {
+                col.minWidth = Math.max(floor, 152);
             }
             // Prose needs to wrap. Every other table in this app holds short
             // values where truncating with an ellipsis is the right call, but
@@ -577,22 +638,72 @@ export default SplunkVisualizationBase.extend({
                 col.variableHeight = true;
             }
 
-            // A CVE id is rendered as a link into the encyclopaedia, wherever
-            // it appears and whatever the column is called. Done as a
-            // formatter rather than a click handler on purpose: a link shows
-            // the reader that the cell is clickable, opens in a new tab
-            // without any JavaScript of ours, and cannot fight the row
-            // selection that Findings needs for accepting a risk. A click
-            // handler would have had to guess whether it was competing with
-            // selection or with a drilldown.
-            if (!isColoured(title)) {
+            if (cveActionLinks && lowTitle === 'actions') {
+                col.headerFilter = false;
+                col.headerSort = false;
                 col.formatter = function (cell) {
                     var v = cell.getValue();
-                    // A multivalue field arrives as an array. Tabulator's own
-                    // rendering would String() it, which joins the values
-                    // with bare commas and runs a list of sentences into one
-                    // line. One line per value instead, which is what a
-                    // multivalue column means.
+                    var text = v === null || v === undefined ? '' : String(v).trim();
+                    if (!isVerifiedAdvisory(text)) {
+                        var muted = document.createElement('span');
+                        muted.className = 'rk-grid-muted';
+                        muted.textContent = 'unavailable';
+                        return muted;
+                    }
+                    var box = document.createElement('span');
+                    box.className = 'rk-grid-actions';
+
+                    var fLink = document.createElement('a');
+                    fLink.className = 'rk-grid-action-link rk-grid-action-primary';
+                    fLink.textContent = 'View findings';
+                    fLink.target = '_blank';
+                    fLink.rel = 'noopener';
+                    fLink.href = cveFindingsHref(text);
+                    fLink.setAttribute('aria-label', 'View open findings for ' + text);
+                    fLink.addEventListener('click', function (ev) { ev.stopPropagation(); });
+
+                    var aLink = document.createElement('a');
+                    aLink.className = 'rk-grid-action-link';
+                    aLink.textContent = 'Read advisory';
+                    aLink.target = '_blank';
+                    aLink.rel = 'noopener';
+                    aLink.href = cveHref(text);
+                    aLink.setAttribute('aria-label', 'Read advisory for ' + text);
+                    aLink.addEventListener('click', function (ev) { ev.stopPropagation(); });
+
+                    box.appendChild(fLink);
+                    box.appendChild(aLink);
+                    return box;
+                };
+            } else if (lowTitle === 'host') {
+                // Keep the raw hostname visible and add a direct keyboard-accessible
+                // Host detail link beside it, stopping click propagation so row
+                // selection and row drilldown continue to work independently.
+                col.formatter = function (cell) {
+                    var v = cell.getValue();
+                    var text = v === null || v === undefined ? '' : String(v).trim();
+                    if (!isSingleHostname(text)) { return text; }
+                    var wrap = document.createElement('span');
+                    wrap.className = 'rk-grid-host-cell';
+                    var nameSpan = document.createElement('span');
+                    nameSpan.className = 'rk-grid-host-name';
+                    nameSpan.textContent = text;
+                    var link = document.createElement('a');
+                    link.className = 'rk-grid-host-link';
+                    link.textContent = 'detail \u2197';
+                    link.target = '_blank';
+                    link.rel = 'noopener';
+                    link.title = 'Open Host detail for ' + text;
+                    link.setAttribute('aria-label', 'Open Host detail for ' + text);
+                    link.href = hostDetailHref(text);
+                    link.addEventListener('click', function (ev) { ev.stopPropagation(); });
+                    wrap.appendChild(nameSpan);
+                    wrap.appendChild(link);
+                    return wrap;
+                };
+            } else if (!isColoured(title)) {
+                col.formatter = function (cell) {
+                    var v = cell.getValue();
                     if (Array.isArray(v)) {
                         var list = document.createElement('div');
                         v.forEach(function (item) {
@@ -603,7 +714,7 @@ export default SplunkVisualizationBase.extend({
                         return list;
                     }
                     var text = v === null || v === undefined ? '' : String(v);
-                    if (!ADVISORY_RE.test(text)) { return text; }
+                    if (!isVerifiedAdvisory(text)) { return text; }
                     var a = document.createElement('a');
                     a.className = 'rk-grid-cve';
                     a.textContent = text;
@@ -611,22 +722,21 @@ export default SplunkVisualizationBase.extend({
                     a.rel = 'noopener';
                     a.title = 'Open ' + text + ' in the advisory encyclopaedia';
                     a.href = cveHref(text);
-                    // Selecting a row and opening a reference are different
-                    // intentions; clicking the link must not also tick the box.
                     a.addEventListener('click', function (ev) { ev.stopPropagation(); });
                     return a;
                 };
             }
             if (isColoured(title)) {
+                var isConfCol = lowTitle.indexOf('confidence') !== -1;
                 col.formatter = function (cell) {
                     var v = cell.getValue();
-                    var colour = VALUE_COLOR[String(v === null ? '' : v).toLowerCase()];
+                    var key = String(v === null || v === undefined ? '' : v).toLowerCase();
+                    var colour = isConfCol ? CONFIDENCE_COLOR[key] : VALUE_COLOR[key];
                     var span = document.createElement('span');
                     span.textContent = v === null || v === undefined ? '' : v;
                     if (colour) {
-                        span.className = 'rk-grid-tag';
-                        span.style.color = colour;
-                        span.style.borderColor = colour;
+                        span.className = isConfCol ? 'rk-grid-tag rk-grid-tag-evidence' : 'rk-grid-tag';
+                        span.style.setProperty('--rk-marker', colour);
                     }
                     return span;
                 };
@@ -640,32 +750,110 @@ export default SplunkVisualizationBase.extend({
             return o;
         });
 
+        function renderRowDetails(row) {
+            var el = row.getElement();
+            if (!el) { return; }
+            var existing = el.querySelector('.rk-grid-details');
+            var d = row.getData();
+            if (!d._rkExpanded) {
+                if (existing && existing.parentNode) { existing.parentNode.removeChild(existing); }
+                return;
+            }
+            if (!existing) {
+                existing = document.createElement('div');
+                existing.className = 'rk-grid-details';
+                var dl = document.createElement('dl');
+                detailFieldDefs.forEach(function (df) {
+                    var val = d[df.key];
+                    var dt = document.createElement('dt');
+                    dt.textContent = df.title;
+                    var dd = document.createElement('dd');
+                    dd.textContent = (val === null || val === undefined || val === '') ? 'unavailable' : String(val);
+                    dl.appendChild(dt);
+                    dl.appendChild(dd);
+                });
+                existing.appendChild(dl);
+                el.appendChild(existing);
+            }
+        }
+
+        if (detailFieldDefs.length) {
+            columns.unshift({
+                title: '',
+                field: '_rkExpand',
+                hozAlign: 'center',
+                headerSort: false,
+                headerFilter: false,
+                resizable: false,
+                download: false,
+                width: 36,
+                formatter: function (cell) {
+                    var row = cell.getRow();
+                    var open = !!row.getData()._rkExpanded;
+                    var btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'rk-grid-expand';
+                    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+                    btn.setAttribute('aria-label', open ? 'Hide row details' : 'Show row details');
+                    btn.textContent = open ? '\u25be' : '\u25b8';
+                    btn.addEventListener('click', function (ev) {
+                        ev.stopPropagation();
+                        var d = row.getData();
+                        d._rkExpanded = !d._rkExpanded;
+                        btn.setAttribute('aria-expanded', d._rkExpanded ? 'true' : 'false');
+                        btn.setAttribute('aria-label', d._rkExpanded ? 'Hide row details' : 'Show row details');
+                        btn.textContent = d._rkExpanded ? '\u25be' : '\u25b8';
+                        renderRowDetails(row);
+                        try { row.normalizeHeight(); } catch (e) { /* virtual mode */ }
+                    });
+                    return btn;
+                },
+            });
+        }
+
         var selectable = String(this._opt(config, 'selectable') || 'no') === 'yes';
+        var rowSelectableCheck = function (row) {
+            if (!requireVerifiedId || cveFieldIdx < 0) { return true; }
+            var d = row.getData();
+            return isVerifiedAdvisory(d['c' + cveFieldIdx]);
+        };
         if (selectable) {
             columns.unshift({
                 formatter: 'rowSelection', titleFormatter: 'rowSelection',
-                hozAlign: 'center', headerSort: false, width: 42,
-                cellClick: function (e, cell) { cell.getRow().toggleSelect(); },
+                hozAlign: 'center', headerSort: false, width: 42, download: false,
+                cellClick: function (e, cell) {
+                    if (rowSelectableCheck(cell.getRow())) {
+                        cell.getRow().toggleSelect();
+                    }
+                },
             });
         }
+
+        var drillable = String(this._opt(config, 'drilldown') || 'enabled') !== 'disabled';
 
         try {
             this.table = new Tabulator(host, {
                 data: tableData,
                 columns: columns,
                 selectableRows: selectable ? true : false,
-                // fitColumns, not fitDataStretch. fitDataStretch sizes to the
-                // content and then stretches the last column, which overshoots
-                // the panel by a few pixels on narrow tables and leaves a
-                // permanent horizontal scrollbar under a two-column grid.
-                // fitColumns divides the panel width instead, and minWidth
-                // below still forces a scrollbar on genuinely wide tables like
-                // Findings, where scrolling is the correct answer.
+                selectableRowsCheck: selectable ? rowSelectableCheck : undefined,
+                rowFormatter: function (row) {
+                    var el = row.getElement();
+                    if (!el) { return; }
+                    if (selectable && !rowSelectableCheck(row)) {
+                        el.classList.add('rk-grid-unselectable');
+                        el.title = 'Identifier unavailable: excluded from CVE-specific actions';
+                    }
+                    if (drillable) {
+                        el.setAttribute('tabindex', '0');
+                        el.setAttribute('role', 'row');
+                    }
+                    if (detailFieldDefs.length) {
+                        renderRowDetails(row);
+                    }
+                },
                 layout: 'fitColumns',
-                // A visible guide while dragging.
                 resizableColumnGuide: true,
-                // Virtual DOM. Ten thousand rows rendered eagerly would lock
-                // the tab; Tabulator only builds the visible window.
                 renderVertical: 'virtual',
                 height: '100%',
                 placeholder: 'No rows match the filters above.',
@@ -733,6 +921,14 @@ export default SplunkVisualizationBase.extend({
         // applying the filter, so it reports the pre-filter total and the
         // label sits there looking authoritative and wrong.
         function setCount(shown) {
+            var hasTotal = isFinite(totalCountNum) && totalCountNum > rows.length;
+            if (hasTotal) {
+                var rangeBit = pageRangeStr ? (' (rows ' + pageRangeStr + ' of ' + totalCountNum.toLocaleString() + ' matched)') : (' of ' + totalCountNum.toLocaleString() + ' matched');
+                count.textContent = shown === rows.length
+                    ? rows.length.toLocaleString() + ' loaded' + rangeBit
+                    : shown.toLocaleString() + ' shown of ' + rows.length.toLocaleString() + ' loaded' + rangeBit;
+                return;
+            }
             count.textContent = shown === rows.length
                 ? shown.toLocaleString() + ' rows'
                 : shown.toLocaleString() + ' of ' + rows.length.toLocaleString() + ' rows shown';
@@ -779,7 +975,10 @@ export default SplunkVisualizationBase.extend({
         // listener is not guessing at positions.
         if (selectable) {
             var emit = function () {
-                var picked = self.table.getSelectedData().map(function (d) {
+                var picked = self.table.getSelectedData().filter(function (d) {
+                    if (!requireVerifiedId || cveFieldIdx < 0) { return true; }
+                    return isVerifiedAdvisory(d['c' + cveFieldIdx]);
+                }).map(function (d) {
                     var o = {};
                     for (var i = 0; i < fields.length; i++) { o[fields[i].name] = d['c' + i]; }
                     return o;
@@ -809,29 +1008,45 @@ export default SplunkVisualizationBase.extend({
         // the clicked row, plus click.name / click.value for the cell -- so the
         // existing $row.hostname$ and $row.Technique$ references resolve
         // unchanged.
-        if (String(this._opt(config, 'drilldown') || 'enabled') !== 'disabled') {
-            this.table.on('cellClick', function (e, cell) {
-                var rowData = cell.getRow().getData();
+        if (drillable) {
+            var emitRowDrilldown = function (rowData, clickCol, clickVal, domEvent) {
                 var payload = {};
                 for (var i = 0; i < fields.length; i++) {
                     var v = rowData['c' + i];
-                    // The BARE field name is the one that works: Splunk adds
-                    // the row. prefix itself, so a payload keyed on
-                    // "row.hostname" leaves $row.hostname$ in the URL
-                    // unsubstituted. The prefixed copy is kept alongside it
-                    // because it costs nothing and the framework's handling of
-                    // this is undocumented enough to be worth not relying on.
                     payload[fields[i].name] = v;
                     payload['row.' + fields[i].name] = v;
                 }
-                payload['click.name'] = cell.getColumn().getDefinition().title;
-                payload['click.value'] = cell.getValue();
+                payload['click.name'] = clickCol || (fields[0] ? fields[0].name : '');
+                payload['click.value'] = clickVal !== undefined ? clickVal : rowData.c0;
                 payload['name'] = payload['click.name'];
                 payload['value'] = payload['click.value'];
                 self.drilldown({
                     action: SplunkVisualizationBase.FIELD_VALUE_DRILLDOWN,
                     data: payload,
-                }, e);
+                }, domEvent);
+            };
+            this.table.on('cellClick', function (e, cell) {
+                emitRowDrilldown(
+                    cell.getRow().getData(),
+                    cell.getColumn().getDefinition().title,
+                    cell.getValue(),
+                    e
+                );
+            });
+            // Keyboard support for clickable rows: Enter/Space on a focused
+            // row emits the exact same drilldown payload as a pointer click.
+            host.addEventListener('keydown', function (ev) {
+                if (ev.key !== 'Enter' && ev.key !== ' ') { return; }
+                var t = ev.target;
+                if (!t || !t.classList || !t.classList.contains('tabulator-row')) { return; }
+                var allRows = self.table ? self.table.getRows('visible') : [];
+                for (var r = 0; r < allRows.length; r++) {
+                    if (allRows[r].getElement() === t) {
+                        ev.preventDefault();
+                        emitRowDrilldown(allRows[r].getData(), fields[0] ? fields[0].name : '', allRows[r].getData().c0, ev);
+                        break;
+                    }
+                }
             });
             host.classList.add('rk-grid-clickable');
         }

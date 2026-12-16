@@ -5,8 +5,8 @@
   <row>
     <panel>
       <html>
-        <div class="rk-status rk-warn" style="margin:0 0 4px;">
-          <b>Every rule ships switched off, and this page is where you decide whether to switch one on.</b>
+        <div class="rk-status rk-warn rk-help-note" style="margin:0 0 4px;">
+          <b>Confirmed permitted service traffic can raise priority by one tier by default.</b>
           <span>An escalation rule re-orders the queue for the whole estate. It never
           invents a finding, never changes a CVE's severity and never lowers anything:
           a rule can only bump a finding up. The replay below runs every rule against

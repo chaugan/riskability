@@ -115,70 +115,12 @@ back on.
 
 ## 3. The pipeline
 
-Three saved searches an hour, all on the search head, plus a daily health
-watch. Nothing else moves.
-
-```
-┌───────────────────────── search head ──────────────────────────┐
-│                                                                │
-│ :50  Riskability AI - generate candidate queue                 │
-│        open findings → one row per distinct CVE, worst case    │
-│        across the fleet; T0 extremes decided in SPL and        │
-│        dropped; verdict-cache hits dropped; ordered KEV first  │
-│        then EPSS; cut to the budget                            │
-│                          │ collect                             │
-│                          ▼                                     │
-│              index=riskability_ai_candidates                   │
-│                          │                                     │
-│ :52  Riskability AI - analyze latest queue                     │
-│        | riskabilityaianalyze   (chunked=true, local=true)     │
-│        cache read → thread pool → schema validation → upsert   │
-│              │                             │                   │
-│              ▼                             ▼ HTTPS             │
-│      KV riskability_aiverdicts     POST /v1/chat/completions   │
-│        (the cache, and the                  to the configured  │
-│         dashboard's source)                 model endpoint     │
-│              │                                                 │
-│ :55  Riskability AI - expand verdicts to findings              │
-│        one verdict per CVE × per-asset adjustment              │
-│                          │ collect + KV summary row            │
-│                          ▼                                     │
-│              index=riskability_ai_prioritized                  │
-│              index=riskability_ai_alerts (P0 and P1 only)      │
-│                                                                │
-│ 06:15 Riskability AI - results stopped arriving                │
-│        fires when a full day passed with no result at all      │
-└────────────────────────────────────────────────────────────────┘
-```
-
-### :50 The candidate queue
-
-The `riskability_open_findings` macro, reduced to one row per CVE. Each row
-carries the fleet's worst case for that CVE: reach class and listening
-evidence from `riskability_reach_lookup`, CVSS and advisory title from
-`riskability_advisory_lookup`, KEV status, and the version-match verdict
-Riskability already computed.
-
-Three filters run before the budget cut, in this order:
-
-1. **T0, deterministic.** KEV plus internet-facing plus confirmed version
-   match plus CVSS 7 or above is P0 without a model; CVSS under 4 plus EPSS
-   under 5% plus not KEV plus not internet-facing plus a version that is not
-   in the affected range is P4 without a model. Both rules are written in SPL
-   here and again, identically, at expansion time, so a CVE that never
-   reaches the model still gets its tier. (`ai_config.t0_rules` is the same
-   pair in Python. The shipped pipeline runs the SPL copies; the Python one
-   is what the test suite exercises, which is also what would catch the two
-   drifting apart.)
-2. **The verdict cache.** Each row's content signature (`rk_sig`) is compared
-   against the signature stored on the cached verdict for that CVE. Equal
-   means the stored verdict still applies and the row is dropped from the
-   queue entirely.
-3. **The budget.** What survives is ordered KEV first, then by EPSS
-   descending, and cut to `riskability_ai_candidate_cap`. The cut is
-   deliberately at the tail of an urgency ordering: the rows that fall off
-   are the least urgent ones known this hour, and they are still in the
-   queue next hour.
+At minute 50 the candidate search scores each open finding from KEV, EPSS,
+CVSS, current binding and version evidence. It chooses the highest current priority score
+per CVE with a deterministic finding-key tie break. Binding class distinguishes
+unassessed, no attributed listener, loopback, specific address and wildcard.
+A wildcard alone cannot establish internet exposure. An unchanged verdict
+enters the renewal queue on day six. The configured cap bounds demand.
 
 ### :52 The analysis
 
@@ -222,29 +164,16 @@ The saved search ends in a `stats` that counts verdicts, model calls,
 fallbacks and cache hits, so the job history for the run says what the run
 cost.
 
-### :55 The expansion
+### Expansion at minute 55
 
-The verdict is about a CVE. A finding is about a CVE on a particular host,
-and the difference between those two is not something to ask a model twice.
-The expansion search joins the cached verdicts back onto every open finding
-and adjusts deterministically:
-
-| Signal | Effect on the score |
-|---|---|
-| internet-facing / internal / isolated | 0 / -5 / -15 |
-| version match yes / unknown / no | +10 / -5 / -25 |
-| asset criticality high / low | +5 / -5 |
-
-The result is clamped to 0-100 and banded into tiers at 85, 65, 45 and 25.
-The model's score is a fleet worst case, so per-asset adjustment mostly steps
-down from it. T0-decided findings take their fixed tier instead. A finding
-whose CVE has no verdict, or whose verdict is older than seven days, is left
-out of the results rather than given an invented tier: waiting is honest,
-guessing is not.
-
-The same search writes the dashboard's summary row into the
-`riskability_aistate` collection, which is why the AI page runs no searches
-at all when it loads.
+Findings and expansion share per-finding base scores and the one-tier escalation
+rule. Model commentary is eligible for seven days and must match the current
+representative signature. Pending findings retain deterministic priorities.
+The current state lives in `riskability_aicurrent`, keyed by finding. Only
+opened, changed and closed decisions enter history. Entering P0 or P1 creates
+an alert event. The separate overview timestamp advances after every successful
+expansion, including one with no changed priorities. The model-success timestamp
+comes from actual verdicts.
 
 ### Why the search head calls the model
 
@@ -286,41 +215,12 @@ a job id and a search log instead of living in someone else's journal.
 
 ### The verdict signature
 
-A cached verdict is valid only while the signature it was computed for still
-matches. The signature is computed in two places that must agree exactly: as
-an `md5()` in SPL in the queue and expansion searches (field `rk_sig`), and
-in Python in `riskability/ai_config.py verdict_sig()`. If the two ever
-disagree, every CVE re-analyses forever and the cache silently stops being a
-cache, so the pair is worth reading together before either is touched.
-
-What it covers, and why each part:
-
-* the CVE id, the severity, and the KEV bit, because any of those changing
-  changes the answer;
-* CVSS and EPSS as **bands**, not raw numbers: CVSS split at 4, 7 and 9, EPSS
-  at 1%, 5%, 20% and 50%. SPL's `tostring` and Python's `str` disagree about
-  how to render the same float ("14" against "14.000000"), and a signature
-  that drifts between the SPL writer and the Python writer re-analyses
-  forever. Banding takes the float out of the comparison and keeps the
-  signal: a CVE that crosses a band boundary is re-analysed, one that wobbles
-  inside a band is not;
-* the advisory title, because a revised description is a revised prompt;
-* a salt, `"<schema version>:<model name>"`, so that changing the model or
-  the prompt invalidates every stored verdict at once. A verdict is one
-  model's judgement under one prompt, not a fact about the CVE, and neither
-  half of that should be quietly attributed to a successor. The schema half
-  is `SIG_SCHEMA_VERSION` in `riskability/ai_settings.py`, one line to bump
-  when the prompt or the answer schema changes. The whole string has exactly
-  one home, the `riskability_ai_sig_salt` macro: the SPL half expands it
-  directly, the Python half is handed the same expansion, and saving the
-  connection settings re-stamps it from the model name.
-
-Deliberately excluded: anything per-asset (exposure, version match, asset
-criticality). Those are applied by the expansion search after the verdict, so
-they can never trigger a model call. Freshness is time-bounded on top of the
-signature: the expansion treats a verdict older than seven days as stale.
-
----
+The cache signature includes the model salt, advisory data and the selected
+asset, package, version, exposure, permitted traffic, process path, ports,
+available fix and criticality. `riskability_score_inputs` and
+`ai_config.verdict_sig` implement the same field order. An explanation request
+uses an administrator-only job collection keyed by CVE and signature. Long
+calls return a job ID for polling. Late results cannot replace a newer signature.
 
 ## 4. Configuring it (admin flow)
 

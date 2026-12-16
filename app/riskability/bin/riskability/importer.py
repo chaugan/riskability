@@ -29,7 +29,9 @@ cleans it up.
 from __future__ import annotations
 
 import json
+import threading
 import time
+import uuid
 from typing import Callable, Dict, Iterable, Iterator, List, Optional
 
 from . import feed as feedlib
@@ -98,10 +100,283 @@ ECO_DISTINCT_CAP = 8_000_000
 STATE_COLLECTION = "riskability_feedstate"
 STATE_KEY = "current"
 STATUS_KEY = "import_status"
+REQUEST_KEY = "import_request"
+LEASE_KEY = "import_lease"
+
+# Single-writer lease defaults. KeepAlive renews every PROGRESS_EVERY_SECONDS
+# (30s), so 300s comfortably rides out transient KV hiccups and NTP skew while
+# letting a genuinely dead member recover without an hour-long wedge.
+DEFAULT_LEASE_TTL = 300
+LEASE_RENEW_MARGIN = 30
+
+# Serializes in-process status reads/merges/upserts between the main worker
+# thread and the background _KeepAlive thread.
+_STATUS_LOCK = threading.Lock()
 
 
 class ImportError_(Exception):
     """The bundle could not be imported."""
+
+
+class LeaseBusyError(ImportError_):
+    """Another worker currently holds the feed writer lease."""
+
+
+class LeaseLostError(ImportError_):
+    """This worker lost its feed writer lease and must stop writing."""
+
+
+def _state_data(kvstore):
+    return kvstore[STATE_COLLECTION].data
+
+
+def _upsert_state(kvstore, row: dict) -> None:
+    """Atomically insert or replace a single row in riskability_feedstate.
+
+    Uses batch_save rather than delete-then-insert so readers never observe a
+    missing pointer or status row between two operations.
+    """
+    _state_data(kvstore).batch_save(row)
+
+
+def read_lease(kvstore) -> Optional[dict]:
+    """Return the current feed writer lease row, or None."""
+    try:
+        rows = _state_data(kvstore).query(query=json.dumps({"_key": LEASE_KEY}))
+    except Exception:
+        return None
+    return rows[0] if rows else None
+
+
+def lease_active(lease_doc: Optional[dict], now: Optional[float] = None) -> bool:
+    """Whether a lease document has not yet expired."""
+    if not lease_doc:
+        return False
+    cur = time.time() if now is None else now
+    try:
+        return float(lease_doc.get("until") or 0) > cur
+    except (TypeError, ValueError):
+        return False
+
+
+def evict_expired_lease(kvstore, lease_doc: Optional[dict],
+                        now: Optional[float] = None) -> bool:
+    """Conditionally delete an expired lease document.
+
+    Matches both the exact lease token and its expiry timestamp so a concurrent
+    renewal or replacement by another member is never deleted.
+    """
+    if not lease_doc or lease_active(lease_doc, now=now):
+        return False
+    selector: Dict[str, object] = {"_key": LEASE_KEY}
+    if "lease" in lease_doc:
+        selector["lease"] = lease_doc["lease"]
+    if "until" in lease_doc:
+        selector["until"] = lease_doc["until"]
+    try:
+        _state_data(kvstore).delete(query=json.dumps(selector))
+        return True
+    except Exception:
+        return False
+
+
+class WriterLease:
+    """Single-writer distributed lease backed by atomic KV Store insert.
+
+    Every member in a search head cluster competes by inserting the unique
+    ``_key="import_lease"`` document. Only one insert can succeed; the holder
+    renews the lease periodically and verifies ownership before destructive or
+    commit writes so a paused worker cannot clobber a newer writer.
+    """
+
+    def __init__(
+        self,
+        kvstore,
+        *,
+        token: str,
+        owner: str = "",
+        job_id: str = "",
+        action: str = "",
+        ttl: int = DEFAULT_LEASE_TTL,
+        margin: int = LEASE_RENEW_MARGIN,
+        acquired_at: int = 0,
+        until: int = 0,
+        local_deadline: float = 0.0,
+    ):
+        self.kvstore = kvstore
+        self.token = token
+        self.owner = owner
+        self.job_id = job_id
+        self.action = action
+        self.ttl = max(1, int(ttl))
+        self.margin = max(0, min(int(margin), max(0, self.ttl // 2)))
+        self.acquired_at = int(acquired_at)
+        self.until = int(until)
+        self._local_deadline = float(local_deadline)
+        self._lost = False
+        self._released = False
+        self._lock = threading.Lock()
+
+    @property
+    def lost(self) -> bool:
+        return self._lost
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    def check_local(self) -> None:
+        """Cheap in-process fence check before dispatching work."""
+        if self._lost or self._released:
+            raise LeaseLostError("feed writer lease is no longer active")
+        if time.monotonic() >= self._local_deadline:
+            self._lost = True
+            raise LeaseLostError("feed writer lease expired locally")
+
+    def verify(self) -> None:
+        """Confirm this writer still owns the live lease in the KV Store."""
+        with self._lock:
+            self.check_local()
+            try:
+                rows = _state_data(self.kvstore).query(
+                    query=json.dumps({"_key": LEASE_KEY}))
+            except Exception as exc:
+                raise LeaseLostError(
+                    f"could not verify feed writer lease: {exc}") from exc
+            active = rows[0] if rows else None
+            if (not active
+                    or active.get("lease") != self.token
+                    or not lease_active(active)):
+                self._lost = True
+                raise LeaseLostError("feed writer lease was lost or expired")
+
+    def is_valid(self) -> bool:
+        try:
+            self.verify()
+            return True
+        except LeaseLostError:
+            return False
+
+    def renew(self) -> bool:
+        """Extend the lease if still safely held.
+
+        Refuses to write once within ``margin`` seconds of expiry or if the
+        KV Store shows a missing/replaced lease, preventing a stalled process
+        from overwriting a successor's lease. Transient KV errors return False
+        without marking the lease lost until the local deadline is reached.
+        """
+        with self._lock:
+            if self._lost or self._released:
+                raise LeaseLostError("feed writer lease is no longer active")
+            mono_start = time.monotonic()
+            now = time.time()
+            if mono_start >= self._local_deadline - self.margin:
+                self._lost = True
+                raise LeaseLostError("feed writer lease exceeded renewal window")
+            try:
+                rows = _state_data(self.kvstore).query(
+                    query=json.dumps({"_key": LEASE_KEY}))
+            except Exception:
+                return False
+            active = rows[0] if rows else None
+            if not active or active.get("lease") != self.token:
+                self._lost = True
+                raise LeaseLostError("feed writer lease was replaced or cleared")
+            try:
+                server_until = float(active.get("until") or 0)
+            except (TypeError, ValueError):
+                server_until = 0.0
+            if server_until <= now + self.margin:
+                self._lost = True
+                raise LeaseLostError("feed writer lease expired on server")
+            new_until = int(now) + self.ttl
+            doc = {
+                "_key": LEASE_KEY,
+                "kind": "lease",
+                "lease": self.token,
+                "owner": self.owner,
+                "job_id": self.job_id,
+                "action": self.action,
+                "acquired_at": self.acquired_at,
+                "renewed_at": int(now),
+                "until": new_until,
+            }
+            try:
+                _upsert_state(self.kvstore, doc)
+            except Exception:
+                return False
+            self.until = new_until
+            self._local_deadline = mono_start + self.ttl
+            return True
+
+    def release(self) -> None:
+        """Release ONLY this writer's lease via conditional delete."""
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+            try:
+                _state_data(self.kvstore).delete(
+                    query=json.dumps({"_key": LEASE_KEY, "lease": self.token}))
+            except Exception:
+                pass
+
+    def __enter__(self) -> "WriterLease":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        self.release()
+        return False
+
+
+def acquire_lease(
+    kvstore,
+    *,
+    owner: str = "",
+    job_id: str = "",
+    action: str = "",
+    ttl: int = DEFAULT_LEASE_TTL,
+    margin: int = LEASE_RENEW_MARGIN,
+) -> WriterLease:
+    """Acquire the single-writer feed lease via atomic KV insert."""
+    now = time.time()
+    mono_start = time.monotonic()
+    current = read_lease(kvstore)
+    if current:
+        if lease_active(current, now=now):
+            holder = current.get("owner") or "another worker"
+            raise LeaseBusyError(f"feed writer lease is currently held by {holder}")
+        evict_expired_lease(kvstore, current, now=now)
+
+    token = uuid.uuid4().hex
+    ttl_i = max(1, int(ttl))
+    doc = {
+        "_key": LEASE_KEY,
+        "kind": "lease",
+        "lease": token,
+        "owner": owner,
+        "job_id": job_id,
+        "action": action,
+        "acquired_at": int(now),
+        "renewed_at": int(now),
+        "until": int(now) + ttl_i,
+    }
+    try:
+        _state_data(kvstore).insert(json.dumps(doc))
+    except Exception as exc:
+        raise LeaseBusyError(f"could not acquire feed writer lease: {exc}") from exc
+    return WriterLease(
+        kvstore,
+        token=token,
+        owner=owner,
+        job_id=job_id,
+        action=action,
+        ttl=ttl_i,
+        margin=margin,
+        acquired_at=int(now),
+        until=int(now) + ttl_i,
+        local_deadline=mono_start + ttl_i,
+    )
 
 
 # A batch_save that fails is usually a moment, not a verdict.
@@ -109,7 +384,8 @@ BATCH_RETRIES = 5
 BATCH_BACKOFF = 2.0
 
 
-def _save_batch(data, batch: List[dict]) -> None:
+def _save_batch(data, batch: List[dict],
+                lease: Optional[WriterLease] = None) -> None:
     """batch_save with bounded retries.
 
     An import is 4.2 million rows in ~4,200 requests, over minutes, against a
@@ -122,18 +398,26 @@ def _save_batch(data, batch: List[dict]) -> None:
     second. Observed on a clean install: failed at exactly 1,000,000 rows with
     the KV Store healthy before and after.
 
-    Retrying is safe because writes are keyed and idempotent: the same batch
-    written twice produces the same documents, and the whole generation is
-    invisible to readers until the pointer flips at the end.
+    Retrying is safe because writes are keyed and idempotent: every record
+    carries a deterministic ``_key`` (either its source key or a generation-
+    scoped ordinal assigned in ``_batches``), so the same batch written twice
+    produces the exact same documents, and the whole generation is invisible
+    to readers until the pointer flips at the end.
     """
     last = None
     for attempt in range(BATCH_RETRIES):
+        if lease is not None:
+            lease.check_local()
         try:
             data.batch_save(*batch)
             return
+        except LeaseLostError:
+            raise
         except Exception as exc:
             last = exc
             if attempt < BATCH_RETRIES - 1:
+                if lease is not None:
+                    lease.verify()
                 time.sleep(BATCH_BACKOFF * (2 ** attempt))
     raise ImportError_(
         f"a batch of {len(batch)} rows could not be written after {BATCH_RETRIES} "
@@ -141,11 +425,20 @@ def _save_batch(data, batch: List[dict]) -> None:
 
 
 def _batches(records: Iterable[dict], generation: int) -> Iterator[List[dict]]:
-    """Group records into batches within both the count and byte limits."""
+    """Group records into batches within both the count and byte limits.
+
+    Assigns a deterministic generation-scoped ``_key`` to records that do not
+    already carry one so ``batch_save`` retries are genuinely idempotent
+    instead of creating duplicate documents. Records that already specify
+    ``_key`` (such as lifecycle and cvedetail) keep their lookup key intact.
+    """
     batch: List[dict] = []
     size = 0
-    for rec in records:
+    for idx, raw in enumerate(records):
+        rec = dict(raw)
         rec["gen"] = generation
+        if not rec.get("_key"):
+            rec["_key"] = f"g{generation}:{idx}"
         encoded = len(json.dumps(rec, separators=(",", ":")))
         if batch and (len(batch) >= MAX_DOCS_PER_BATCH or size + encoded > MAX_BATCH_BYTES):
             yield batch
@@ -189,36 +482,92 @@ def import_status(kvstore) -> Optional[dict]:
     return rows[0] if rows else None
 
 
-def _write_status(kvstore, **fields) -> None:
+def _write_status(
+    kvstore,
+    *,
+    lease: Optional[WriterLease] = None,
+    touch_only: bool = False,
+    **fields,
+) -> bool:
     """Record progress so a long import is observable while it runs.
 
-    Merges into the existing row rather than replacing it. A periodic progress
-    update only carries the loaded count, so a straight replace would drop
-    ``expected_ranges`` and ``bundle_version`` and leave the UI showing 0% for
-    the whole import.
+    Merges into the existing row rather than replacing it, serialized in-process
+    with ``_STATUS_LOCK`` and written with an atomic upsert (``batch_save``) so
+    the status row never disappears and ``_KeepAlive`` cannot interleave with or
+    clobber main-thread transitions.
 
     Best effort: a failure to write status must never abort an import that is
     otherwise succeeding.
     """
-    row = {"_key": STATUS_KEY, "updated_at": int(time.time())}
-    existing = import_status(kvstore) or {}
-    for k, v in existing.items():
-        if k not in ("_key", "_user", "updated_at"):
-            row[k] = v
-    # Starting a new operation clears the previous one's failure text, which
-    # would otherwise be merged forward and shown against a healthy import.
-    if fields.get("state") in ("importing", "fetching", "queued"):
-        row.pop("error", None)
-    row.update(fields)
-    try:
-        data = kvstore[STATE_COLLECTION].data
+    with _STATUS_LOCK:
+        if lease is not None:
+            if lease.lost or lease.released:
+                return False
+            try:
+                lease.check_local()
+            except LeaseLostError:
+                return False
+
+        existing = import_status(kvstore) or {}
+
+        # A REST handler writes state="queued" right after inserting the
+        # request. If a worker already picked up that exact job_id and advanced
+        # its state, never regress it back to "queued".
+        req_job = fields.get("job_id")
+        if (fields.get("state") == "queued"
+                and req_job
+                and existing.get("job_id") == req_job
+                and existing.get("state") in ("fetching", "importing", "cleaning", "done", "failed")):
+            return False
+
+        # KeepAlive beats must only refresh updated_at on an active, matching
+        # operation -- never resurrect a terminal or foreign job's status.
+        if touch_only:
+            if existing.get("state") not in ("queued", "fetching", "importing", "cleaning"):
+                return False
+            if req_job and existing.get("job_id") and existing.get("job_id") != req_job:
+                return False
+            if lease is not None and existing.get("lease") and existing.get("lease") != lease.token:
+                return False
+
+        # If a different lease token is stamped on status, verify we still hold
+        # the live lease before replacing it (protects against a paused writer
+        # clobbering a successor, while still allowing a fresh run to replace a
+        # completed run's status).
+        if (lease is not None
+                and existing.get("lease")
+                and existing.get("lease") != lease.token):
+            if not lease.is_valid():
+                return False
+
+        row = {"_key": STATUS_KEY, "updated_at": int(time.time())}
+        for k, v in existing.items():
+            if k not in ("_key", "_user", "updated_at"):
+                row[k] = v
+
+        # Starting a new operation clears the previous one's failure text and
+        # stale completion/progress fields when a new job begins.
+        if fields.get("state") in ("importing", "fetching", "queued"):
+            row.pop("error", None)
+            if fields.get("state") == "queued":
+                row.pop("finished_at", None)
+                row.pop("lease", None)
+                if req_job and existing.get("job_id") != req_job:
+                    for stale_key in (
+                        "loaded_ranges", "loaded_advisories", "loaded_notaffected",
+                        "expected_ranges", "expected_advisories", "generation",
+                    ):
+                        row.pop(stale_key, None)
+
+        if not touch_only:
+            row.update(fields)
+        if lease is not None:
+            row["lease"] = lease.token
         try:
-            data.delete(json.dumps({"_key": STATUS_KEY}))
+            _upsert_state(kvstore, row)
+            return True
         except Exception:
-            pass
-        data.insert(json.dumps(row))
-    except Exception:
-        pass
+            return False
 
 
 def import_bundle(
@@ -226,20 +575,43 @@ def import_bundle(
     kvstore,
     imported_by: str = "",
     progress: Optional[Callable[[str, int], None]] = None,
+    *,
+    lease: Optional[WriterLease] = None,
+    job_id: str = "",
+    owner: str = "",
+    keepalive_every: int = PROGRESS_EVERY_SECONDS,
 ) -> dict:
     """Validate and import a bundle. Returns the feed-state row that was written.
 
-    The keepalive is started and stopped here rather than inside the work, so
-    that no failure path can leave the thread running. A leaked keepalive would
-    be worse than the problem it solves: it would touch the status row forever
-    and a genuinely stuck import would never be recognised as stuck.
+    Acquires the single-writer lease if the caller did not already supply one,
+    and bounds the keepalive thread here so no failure path can leak it.
     """
-    keepalive = _KeepAlive(kvstore).start()
+    owns_lease = lease is None
+    active_lease = (
+        acquire_lease(kvstore, owner=owner, job_id=job_id, action="import")
+        if owns_lease else lease
+    )
+    keepalive = _KeepAlive(
+        kvstore,
+        every=keepalive_every,
+        lease=active_lease,
+        job_id=job_id,
+    ).start()
     try:
-        return _import_bundle(path, kvstore, imported_by=imported_by,
-                              progress=progress)
+        return _import_bundle(
+            path,
+            kvstore,
+            imported_by=imported_by,
+            progress=progress,
+            lease=active_lease,
+            job_id=job_id,
+            owner=owner,
+            keepalive=keepalive,
+        )
     finally:
         keepalive.stop()
+        if owns_lease:
+            active_lease.release()
 
 
 def _import_bundle(
@@ -247,6 +619,11 @@ def _import_bundle(
     kvstore,
     imported_by: str = "",
     progress: Optional[Callable[[str, int], None]] = None,
+    *,
+    lease: Optional[WriterLease] = None,
+    job_id: str = "",
+    owner: str = "",
+    keepalive: Optional["_KeepAlive"] = None,
 ) -> dict:
     """Validate and import a bundle. Returns the feed-state row that was written.
 
@@ -261,6 +638,9 @@ def _import_bundle(
     manifest = feedlib.read_manifest(path)
     feedlib.verify_members(path, manifest)
 
+    if lease is not None:
+        lease.verify()
+
     previous = current_state(kvstore) or {}
     old_gen = live_generation(kvstore)
     new_gen = old_gen + 1
@@ -269,21 +649,28 @@ def _import_bundle(
     # generation number, and the next attempt reuses that number -- so without
     # clearing first, the orphans merge into the new feed and every duplicated
     # advisory is reported twice. Those rows are unreachable (nothing points at
-    # this generation yet), so removing them is safe at any time.
-    _delete_generation(kvstore, new_gen)
+    # this generation yet), so removing them is safe at any time under our lease.
+    _delete_generation(kvstore, new_gen, lease=lease)
+
+    status_meta = {}
+    if job_id:
+        status_meta["job_id"] = job_id
+    if owner:
+        status_meta["owner"] = owner
 
     expected = manifest.get("counts", {})
     # message and finished_at are reset here because the status row is merged
     # forward: without this the page's "waiting for the feed worker" stayed on
     # the row for the whole import, and the previous run's finished_at sat
     # beside this run's started_at.
-    _write_status(kvstore, state="importing", generation=new_gen,
+    _write_status(kvstore, lease=lease, state="importing", generation=new_gen,
                   bundle_version=manifest.get("bundle_version", ""),
                   message="loading ranges and advisories", finished_at=None,
                   started_at=int(time.time()),
                   expected_ranges=expected.get("ranges", 0),
                   expected_advisories=expected.get("advisories", 0),
-                  loaded_ranges=0, loaded_advisories=0, loaded_notaffected=0)
+                  loaded_ranges=0, loaded_advisories=0, loaded_notaffected=0,
+                  **status_meta)
 
     counts: Dict[str, int] = {}
     # ecosystem -> set of package names, and ecosystem -> row count. Built from
@@ -311,7 +698,7 @@ def _import_bundle(
             # the whole of this loop, which is what makes an interruption
             # harmless rather than destructive.
             for batch in _batches(feedlib.iter_member(path, member), new_gen):
-                _save_batch(data, batch)
+                _save_batch(data, batch, lease=lease)
                 n += len(batch)
                 if kind == "attack":
                     for rec in batch:
@@ -337,16 +724,32 @@ def _import_bundle(
                 # it was in fact still importing.
                 now = time.time()
                 if n >= next_report or (now - last_report) >= PROGRESS_EVERY_SECONDS:
-                    _write_status(kvstore, state="importing", generation=new_gen,
-                                  **{f"loaded_{kind}": n})
+                    if lease is not None:
+                        lease.verify()
+                    _write_status(kvstore, lease=lease, state="importing",
+                                  generation=new_gen, **{f"loaded_{kind}": n},
+                                  **status_meta)
                     next_report = n + PROGRESS_EVERY
                     last_report = now
             counts[kind] = n
+    except LeaseLostError:
+        # Another writer may now own new_gen and import_status; stop immediately
+        # without deleting rows or overwriting shared status.
+        if keepalive is not None:
+            keepalive.stop()
+        raise
     except Exception as exc:
-        _write_status(kvstore, state="failed", generation=new_gen, error=str(exc))
-        # Best effort: drop what this run wrote so it cannot accumulate. The
-        # live generation is untouched either way, so failing here is safe.
-        _delete_generation(kvstore, new_gen)
+        if keepalive is not None:
+            keepalive.stop()
+        if lease is None or lease.is_valid():
+            _write_status(kvstore, lease=lease, state="failed",
+                          generation=new_gen, error=str(exc), **status_meta)
+            # Best effort: drop what this run wrote so it cannot accumulate. The
+            # live generation is untouched either way, so failing here is safe.
+            try:
+                _delete_generation(kvstore, new_gen, lease=lease)
+            except LeaseLostError:
+                pass
         raise ImportError_(f"failed importing {path!r}: {exc}") from exc
 
     # Never flip to an empty generation.
@@ -358,14 +761,21 @@ def _import_bundle(
     # no way to re-fetch a feed it just discarded, an empty import must be
     # rejected here rather than trusted to have been rejected earlier.
     if not any(counts.get(k, 0) for k in ("advisories", "ranges", "attack")):
-        _delete_generation(kvstore, new_gen)
+        if keepalive is not None:
+            keepalive.stop()
+        if lease is not None:
+            lease.verify()
+        _delete_generation(kvstore, new_gen, lease=lease)
         msg = ("the bundle contains no advisories, no version ranges and no "
                "ATT&CK mappings, so it was not imported. The existing feed is "
                "unchanged. This usually means the build host could not reach "
                "the upstream feeds; rebuild the bundle and check its output.")
-        _write_status(kvstore, state="failed", generation=old_gen, error=msg)
+        _write_status(kvstore, lease=lease, state="failed", generation=old_gen,
+                      error=msg, **status_meta)
         raise ImportError_(msg)
 
+    if lease is not None:
+        lease.verify()
     _write_eco_summary(kvstore, new_gen, eco_packages, eco_ranges, eco_exact)
 
     state = {
@@ -391,15 +801,18 @@ def _import_bundle(
         "schema": manifest.get("schema", ""),
         "previous_bundle_version": previous.get("bundle_version", ""),
     }
+    if job_id:
+        state["job_id"] = job_id
 
-    # The atomic flip. Until this single write lands, every reader is still on
-    # the old generation; after it, every reader is on the new one.
-    feedstate = kvstore[STATE_COLLECTION].data
-    try:
-        feedstate.delete(json.dumps({"_key": STATE_KEY}))
-    except Exception:
-        pass
-    feedstate.insert(json.dumps(state))
+    # The atomic flip. Verify the writer lease and confirm no concurrent
+    # generation advanced beneath us, then upsert in one single KV operation
+    # (never delete-then-insert) so readers always see either old_gen or new_gen.
+    if lease is not None:
+        lease.verify()
+    if live_generation(kvstore) != old_gen:
+        raise LeaseLostError(
+            f"live feed generation changed from {old_gen} before commit")
+    _upsert_state(kvstore, state)
 
     # Reclaiming space is the longest silent stretch of an import, and it comes
     # after the feed is already live, which is why it used to look like a hang
@@ -409,29 +822,36 @@ def _import_bundle(
         "loaded_ranges": counts.get("ranges", 0),
         "loaded_advisories": counts.get("advisories", 0),
     }
-    _write_status(kvstore, state="cleaning", generation=new_gen,
+    _write_status(kvstore, lease=lease, state="cleaning", generation=new_gen,
                   message="the new feed is live; reclaiming space from the "
-                          "previous one", **done_counts)
+                          "previous one", **done_counts, **status_meta)
 
     def beat(collection: str) -> None:
-        _write_status(kvstore, state="cleaning", generation=new_gen,
+        _write_status(kvstore, lease=lease, state="cleaning", generation=new_gen,
                       message=f"reclaiming space from the previous feed "
-                              f"({collection})", **done_counts)
+                              f"({collection})", **done_counts, **status_meta)
 
-    sweep_ungenerationed(kvstore, heartbeat=beat)
+    sweep_ungenerationed(kvstore, heartbeat=beat, lease=lease)
 
     # Only now is the old generation unreachable, so removing it is safe. If
     # this is interrupted the leftovers are invisible to readers and will be
     # cleaned up by the next import.
     for gen in range(0, new_gen):
-        _delete_generation(kvstore, gen, heartbeat=beat)
+        _delete_generation(kvstore, gen, heartbeat=beat, lease=lease)
 
-    _write_status(kvstore, state="done", generation=new_gen,
-                  message="", bundle_version=state["bundle_version"],
+    # Stop keepalive BEFORE writing the terminal "done" status so a background
+    # beat can never race with or regress the final row.
+    if keepalive is not None:
+        keepalive.stop()
+    if lease is not None:
+        lease.verify()
+    _write_status(kvstore, lease=lease, state="done", generation=new_gen,
+                  error="", message="", bundle_version=state["bundle_version"],
                   finished_at=int(time.time()),
                   loaded_ranges=counts.get("ranges", 0),
                   loaded_advisories=counts.get("advisories", 0),
-                  loaded_notaffected=counts.get("notaffected", 0))
+                  loaded_notaffected=counts.get("notaffected", 0),
+                  **status_meta)
     return state
 
 
@@ -464,31 +884,58 @@ def _write_eco_summary(kvstore, generation: int, eco_packages: Dict[str, set],
 
 
 class _KeepAlive:
-    """Touch the status row on a clock while a blocking call runs.
+    """Renew the writer lease and touch status on a clock while blocking calls run.
 
     Progress writes happen between units of work, which is fine until one unit
     is itself long. Deleting a generation from a single collection is one
     KV Store call that can take minutes, and nothing can report from inside it.
-    The watchdog reads a timestamp, so a healthy import that is simply busy
-    looks identical to a dead worker and gets reaped, which is reported to the
-    operator as an interruption that never happened.
+    The watchdog reads the lease and timestamp, so a healthy import that is
+    simply busy looks identical to a dead worker unless this keeps beating.
 
-    Only updated_at moves. State, message and counts are left to the code doing
-    the actual work, so this cannot invent progress that is not happening.
+    Only updated_at moves on status (and only for an active, matching job),
+    serialized with ``_STATUS_LOCK`` and gated on lease ownership, so a beat can
+    never invent progress, resurrect a finished state, or clobber a new writer.
     """
 
-    def __init__(self, kvstore, every: int = 30):
-        self.kvstore, self.every = kvstore, every
+    def __init__(
+        self,
+        kvstore,
+        every: int = 30,
+        *,
+        lease: Optional[WriterLease] = None,
+        job_id: str = "",
+    ):
+        self.kvstore = kvstore
+        self.every = every
+        self.lease = lease
+        self.job_id = job_id
         self._stop = None
         self._thread = None
 
+    def beat_once(self) -> bool:
+        """Execute a single renewal + status touch. Returns False to stop."""
+        if self._stop is not None and self._stop.is_set():
+            return False
+        if self.lease is not None:
+            try:
+                self.lease.renew()
+            except LeaseLostError:
+                if self._stop is not None:
+                    self._stop.set()
+                return False
+        if self._stop is not None and self._stop.is_set():
+            return False
+        extra = {"job_id": self.job_id} if self.job_id else {}
+        _write_status(self.kvstore, lease=self.lease, touch_only=True, **extra)
+        return True
+
     def start(self):
-        import threading
         self._stop = threading.Event()
 
         def beat():
             while not self._stop.wait(self.every):
-                _write_status(self.kvstore)
+                if not self.beat_once():
+                    break
 
         self._thread = threading.Thread(target=beat, daemon=True)
         self._thread.start()
@@ -499,6 +946,7 @@ class _KeepAlive:
             self._stop.set()
         if self._thread:
             self._thread.join(timeout=5)
+            self._thread = None
 
     def __enter__(self):
         return self.start()
@@ -508,7 +956,8 @@ class _KeepAlive:
         return False
 
 
-def _delete_generation(kvstore, generation: int, heartbeat=None) -> None:
+def _delete_generation(kvstore, generation: int, heartbeat=None,
+                       lease: Optional[WriterLease] = None) -> None:
     """Remove every row of one generation. Safe to interrupt and re-run.
 
     heartbeat is called per collection. Deleting a generation of a large feed
@@ -516,6 +965,8 @@ def _delete_generation(kvstore, generation: int, heartbeat=None) -> None:
     workers cannot tell this from a crash.
     """
     for collection in list(COLLECTIONS.values()) + [ECO_COLLECTION]:
+        if lease is not None:
+            lease.verify()
         if heartbeat:
             heartbeat(collection)
         try:
@@ -524,7 +975,8 @@ def _delete_generation(kvstore, generation: int, heartbeat=None) -> None:
             pass
 
 
-def sweep_ungenerationed(kvstore, heartbeat=None) -> None:
+def sweep_ungenerationed(kvstore, heartbeat=None,
+                         lease: Optional[WriterLease] = None) -> None:
     """Remove rows that carry no generation at all.
 
     These predate generations, or were left by a version that could not delete
@@ -544,6 +996,8 @@ def sweep_ungenerationed(kvstore, heartbeat=None) -> None:
     being true after the first successful import and never becomes true again.
     """
     for collection in list(COLLECTIONS.values()) + [ECO_COLLECTION]:
+        if lease is not None:
+            lease.verify()
         if heartbeat:
             heartbeat(collection)
         try:
@@ -635,3 +1089,16 @@ def member_id(service) -> str:
         if value:
             return value
     return ""
+
+
+def is_clustered(service) -> bool:
+    """Whether this search head is a member of a search head cluster.
+
+    Returns False if server.conf cannot be inspected, preserving standalone
+    behaviour when running offline or against older Splunk builds.
+    """
+    try:
+        conf = service.confs["server"]["shclustering"]
+        return (conf.content.get("disabled") or "1").strip().lower() not in ("1", "true")
+    except Exception:
+        return False

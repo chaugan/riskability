@@ -1,3 +1,26 @@
+/* Shared with Firewall capacity. Visualizations supply standalone fallbacks
+   because their previews may run outside the Riskability app. */
+:root {
+    --rk-surface: #1a1d21;
+    --rk-edge: #414952;
+    --rk-rule: #353c45;
+    --rk-header: #292f36;
+    --rk-ink: #f2f4f6;
+    --rk-body: #d5dde5;
+    --rk-muted: #b1bbc4;
+    --rk-link: #80cbfa;
+    --rk-good: #71d5ae;
+    --rk-warning: #f7c96a;
+    --rk-danger: #ff948b;
+    --rk-neutral: #99bdd3;
+    --rk-control: #30353d;
+    --rk-control-edge: #59636f;
+    --rk-hover: #253340;
+    --rk-selected: #1e4156;
+    --rk-number: clamp(24px, 2.4vw, 36px);
+    --rk-gap: 14px;
+}
+
 /*
  * Styles Splunk loads on every page of this app.
  *
@@ -9,21 +32,35 @@
  * styling belongs in application.css, which Splunk includes app-wide.
  */
 
+/* Tie the lock to the live modal, including Escape, removal and stacked dialogs.
+   The route planner and exception overlays keep their own scrollable content. */
+html:has(dialog.rr-picker[open], .rk-exc-overlay, #rk-routes.rr-big),
+body:has(dialog.rr-picker[open], .rk-exc-overlay, #rk-routes.rr-big) {
+    overflow: hidden !important;
+    overscroll-behavior: none;
+}
+html:has(dialog.rr-picker[open], .rk-exc-overlay, #rk-routes.rr-big) {
+    scrollbar-gutter: stable;
+}
+dialog.rr-picker[open], .rk-exc-overlay, #rk-routes.rr-big {
+    overscroll-behavior: contain;
+}
+
 /* Callouts. The colour carries the same meaning everywhere: grey explains,
    amber cautions, red is a problem. */
 .rk-status {
     border-left: 3px solid #708794;
     padding: 10px 14px;
     margin-bottom: 14px;
-    background: #1a1d21;
+    background: var(--rk-surface);
     line-height: 1.5;
     font-size: 12px;
-    color: #d5d8dc;
+    color: var(--rk-body);
 }
 /* Only the callout's opening b is its heading. Every other b in a callout is
    emphasis inside a sentence, and blocking all of them threw a word like
    "Findings" onto a line of its own mid-paragraph on every page in the app. */
-.rk-status b { color: #f2f4f5; }
+.rk-status b { color: var(--rk-ink); }
 .rk-status > b:first-child { display: block; margin-bottom: 2px; }
 /* A callout's spans are paragraphs. Left inline they run together into one
    block of prose, which is how a caution written as two separate points ends
@@ -31,36 +68,37 @@
 .rk-status > span { display: block; }
 .rk-status > span + span { margin-top: 7px; }
 .rk-status code {
-    background: #23272e; color: #d5d8dc; padding: 1px 5px;
+    background: #23272e; color: var(--rk-body); padding: 1px 5px;
     border-radius: 2px; font-size: 11px;
 }
 .rk-good { border-left-color: #53a051; }
-.rk-good > b:first-child { color: #6db56b; }
-.rk-warn { border-left-color: #f8be34; }
-.rk-warn > b:first-child { color: #f8be34; }
-.rk-bad  { border-left-color: #dc4e41; }
-.rk-bad > b:first-child { color: #e26d63; }
-.rk-bad-text { color: #e26d63; }
-.rk-dim { color: #9aa4ae; font-size: 12px; line-height: 1.5; }
+.rk-good > b:first-child { color: var(--rk-good); }
+.rk-warn { border-left-color: var(--rk-warning); }
+.rk-warn > b:first-child { color: var(--rk-warning); }
+.rk-bad  { border-left-color: var(--rk-danger); }
+.rk-bad > b:first-child { color: var(--rk-danger); }
+.rk-bad-text { color: var(--rk-danger); }
+.rk-dim { color: var(--rk-muted); font-size: 12px; line-height: 1.5; }
 
 /* Drilldown toolbar: what a click filtered, and how to undo it. A dashboard
    that quietly stays filtered is worse than one that never filters, because
    the next number read is wrong and looks right. */
 .rk-drill-bar {
     display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-    padding: 6px 2px; font-size: 12px; color: #9aa4ae;
+    padding: 6px 2px; font-size: 12px; color: var(--rk-muted);
 }
 .rk-drill-hint { max-width: 620px; }
 .rk-drill-state {
-    margin-left: auto; color: #f8be34;
-    border: 1px solid #4a4326; background: #2c2f34;
+    margin-left: auto; color: var(--rk-warning);
+    border: 1px solid #4a4326; background: var(--rk-control);
     padding: 3px 10px; border-radius: 12px;
 }
 .rk-drill-clear {
-    color: #d5d8dc; border: 1px solid #46474a; background: #2c2f34;
+    color: var(--rk-body); border: 1px solid var(--rk-control-edge); background: var(--rk-control);
     padding: 3px 12px; border-radius: 3px; text-decoration: none;
 }
-.rk-drill-clear:hover { border-color: #6b6f76; color: #f2f4f5; text-decoration: none; }
+.rk-drill-clear:hover { border-color: #6b6f76; color: var(--rk-ink); text-decoration: none; }
+.rk-drill-clear:focus-visible { outline: 2px solid #708794; outline-offset: 2px; }
 
 /* The per-panel explanation, and the control that shows or hides it.
 
@@ -88,9 +126,9 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  background: #2c2f34;
-  border: 1px solid #46474a;
-  color: #d5d8dc;
+  background: var(--rk-control);
+  border: 1px solid var(--rk-control-edge);
+  color: var(--rk-body);
   font: inherit;
   font-size: 12px;
   line-height: 1;
@@ -101,7 +139,7 @@
 }
 
 .rk-help-toggle:hover {
-  color: #f2f4f5;
+  color: var(--rk-ink);
   border-color: #708794;
 }
 
@@ -130,7 +168,7 @@
   height: 14px;
   flex: 0 0 auto;
   border-radius: 999px;
-  background: #46474a;
+  background: var(--rk-control-edge);
   transition: background-color .12s ease;
 }
 
@@ -141,11 +179,11 @@
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background: #1a1d21;
+  background: var(--rk-surface);
   transition: transform .12s ease;
 }
 
-.rk-help-toggle.is-on { color: #f2f4f5; }
+.rk-help-toggle.is-on { color: var(--rk-ink); }
 .rk-help-toggle.is-on .rk-help-switch { background: #708794; }
 .rk-help-toggle.is-on .rk-help-knob { transform: translateX(12px); }
 
@@ -155,18 +193,19 @@
   .rk-help-knob { transition: none; }
 }
 
-/* Hiding a note leaves the panel it belonged to untouched.
-
-   Never a red one. This app's callouts mean one thing each: grey explains,
-   amber cautions, red is a problem. The first two are the app talking about
-   itself and are what the toggle is for. A red one only appears because
-   something is wrong right now, and it is generally inside a row that renders
-   only while that is true, so it is state rather than explanation. Hiding
-   "Some hosts are matched but not folded in" would suppress a warning that open
-   counts are currently over-reported, which is precisely the thing a reader
-   turning off the notes would not expect to lose. */
-body.rk-help-off .rk-status:not(.rk-bad) {
+/* Hiding panel notes only hides elements explicitly marked .rk-help-note.
+   Live operational state and data-quality warnings (.rk-status without
+   .rk-help-note, including missing-feed notices, stale rollups, live import
+   progress and AI switch status) always remain visible even when a reader
+   turns explanatory panel notes off. */
+body.rk-help-off .rk-help-note {
   display: none;
+}
+
+@media print {
+  body.rk-help-off .rk-help-note {
+    display: block !important;
+  }
 }
 
 /* ---- Host detail: the dossier header -------------------------------------
@@ -187,19 +226,19 @@ body.rk-help-off .rk-status:not(.rk-bad) {
     gap: 4px 32px;
     padding: 16px 18px 14px;
     background: #23272e;
-    border: 1px solid #33383f;
+    border: 1px solid var(--rk-rule);
     border-radius: 3px;
     font-variant-numeric: tabular-nums;
 }
 .rk-hostcard-id { min-width: 0; }
 .rk-hostname {
-    font-size: 20px; font-weight: 600; color: #f2f4f5;
+    font-size: 20px; font-weight: 600; color: var(--rk-ink);
     line-height: 1.2; word-break: break-all;
 }
-.rk-hostos { font-size: 13px; color: #d5d8dc; margin-top: 3px; }
+.rk-hostos { font-size: 13px; color: var(--rk-body); margin-top: 3px; }
 .rk-hostmachine {
     font-family: Menlo, Consolas, monospace;
-    font-size: 11px; color: #9aa4ae; margin-top: 5px;
+    font-size: 11px; color: var(--rk-muted); margin-top: 5px;
     word-break: break-all; line-height: 1.5;
 }
 
@@ -213,15 +252,15 @@ body.rk-help-off .rk-status:not(.rk-bad) {
 }
 .rk-clock { display: flex; flex-direction: column; min-width: 0; }
 .rk-clock-k {
-    font-size: 11px; color: #9aa4ae; text-transform: none;
+    font-size: 11px; color: var(--rk-muted); text-transform: none;
     letter-spacing: 0.01em;
 }
-.rk-clock-v { font-size: 14px; font-weight: 600; color: #f2f4f5; margin-top: 1px; }
+.rk-clock-v { font-size: 14px; font-weight: 600; color: var(--rk-ink); margin-top: 1px; }
 .rk-hostcard-foot {
     grid-column: 1 / -1;
     margin-top: 10px; padding-top: 10px;
-    border-top: 1px solid #33383f;
-    font-size: 12px; color: #9aa4ae;
+    border-top: 1px solid var(--rk-rule);
+    font-size: 12px; color: var(--rk-muted);
 }
 
 /* A caption that reads as a footnote rather than as a second panel. The house
@@ -231,7 +270,7 @@ body.rk-help-off .rk-status:not(.rk-bad) {
  * one job they exist for. */
 .rk-status.rk-note {
     background: transparent;
-    border-left: 2px solid #33383f;
+    border-left: 2px solid var(--rk-rule);
     padding: 6px 0 6px 10px;
     font-size: 11px;
     margin: 8px 0 0;
@@ -252,30 +291,30 @@ body.rk-help-off .rk-status:not(.rk-bad) {
     grid-template-columns: minmax(200px, 1.2fr) 1fr 1fr;
     gap: 16px 28px;
     padding: 16px 18px;
-    background: #1a1d21;
-    border: 1px solid #2b3238;
+    background: var(--rk-surface);
+    border: 1px solid var(--rk-edge);
     border-radius: 3px;
 }
 /* Spans both clock rows so the name sits against all four of them rather than
    against the first one, which left the machine id orphaned under a gap. */
 .rk-ident-who { grid-column: 1; grid-row: 1 / span 2; }
 .rk-ident-name {
-    color: #f2f4f5; font-size: 19px; font-weight: 600;
+    color: var(--rk-ink); font-size: 19px; font-weight: 600;
     line-height: 1.2; word-break: break-all;
 }
-.rk-ident-os { color: #d5d8dc; font-size: 12px; margin-top: 5px; }
-.rk-ident-machine { color: #9aa2ab; font-size: 11px; margin-top: 3px; }
+.rk-ident-os { color: var(--rk-body); font-size: 12px; margin-top: 5px; }
+.rk-ident-machine { color: var(--rk-muted); font-size: 11px; margin-top: 3px; }
 /* Label above value, not beside it: the values are short and the labels are
    not, so a row layout ragged the numbers into four different columns. */
 .rk-ident-clock span {
-    display: block; color: #9aa2ab; font-size: 11px; margin-bottom: 3px;
+    display: block; color: var(--rk-muted); font-size: 11px; margin-bottom: 3px;
 }
-.rk-ident-clock b { color: #f2f4f5; font-size: 15px; font-weight: 600; }
+.rk-ident-clock b { color: var(--rk-ink); font-size: 15px; font-weight: 600; }
 .rk-ident-foot {
     grid-column: 1 / -1;
-    border-top: 1px solid #2b3238;
+    border-top: 1px solid var(--rk-edge);
     padding-top: 10px;
-    color: #9aa2ab; font-size: 11px;
+    color: var(--rk-muted); font-size: 11px;
 }
 /* One column once the panel is too narrow to keep three, which is what a
    half width dashboard column or a laptop in a split does to it. */
@@ -292,31 +331,307 @@ body.rk-help-off .rk-status:not(.rk-bad) {
     grid-template-columns: minmax(220px, 1.3fr) 1fr 1fr 1fr;
     gap: 16px 28px;
     padding: 16px 18px;
-    background: #1a1d21;
-    border: 1px solid #2b3238;
+    background: var(--rk-surface);
+    border: 1px solid var(--rk-edge);
     border-radius: 3px;
     align-items: start;
 }
-.rk-win-name { color: #f2f4f5; font-size: 16px; font-weight: 600; }
+.rk-win-name { color: var(--rk-ink); font-size: 16px; font-weight: 600; }
 /* The badge carries the colour the table's Distance cell used to. Only the two
    states that map cleanly get one. */
 .rk-win-badge {
     display: inline-block; margin-top: 8px;
     padding: 3px 9px; border-radius: 3px;
     font-size: 12px; font-weight: 600;
-    background: #33383f; color: #f2f4f5;
+    background: var(--rk-rule); color: var(--rk-ink);
 }
 .rk-win-ok { background: #3f7d7a; }
 .rk-win-none { background: #6b5a2a; }
-.rk-win-fact span { display: block; color: #9aa2ab; font-size: 11px; margin-bottom: 3px; }
+.rk-win-fact span { display: block; color: var(--rk-muted); font-size: 11px; margin-bottom: 3px; }
 .rk-win-fact b {
-    display: block; color: #f2f4f5; font-size: 15px;
+    display: block; color: var(--rk-ink); font-size: 15px;
     font-weight: 600; font-variant-numeric: tabular-nums;
 }
 /* The provenance line. A build derived from the cumulative update names the
    servicing branch, so where the number came from changes how to read it. */
-.rk-win-fact i { display: block; color: #9aa2ab; font-size: 11px; font-style: normal; margin-top: 3px; }
+.rk-win-fact i { display: block; color: var(--rk-muted); font-size: 11px; font-style: normal; margin-top: 3px; }
 @media (max-width: 900px) {
     .rk-win { grid-template-columns: 1fr 1fr; }
     .rk-win-id { grid-column: 1 / -1; }
+}
+
+/* Work-list context strip (Findings) and explicit keyboard-accessible tile
+   action links (Start here, Fleet overview). */
+.rk-worklist-meta {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 14px 20px;
+    align-items: center;
+    font-size: 12px;
+    color: var(--rk-muted);
+}
+.rk-worklist-stats {
+    display: grid;
+    grid-template-columns: repeat(3,minmax(0,1fr));
+    gap: 14px;
+}
+.rk-total { display: grid; gap: 4px; }
+.rk-total b { color: var(--rk-ink); }
+.rk-worklist-actions { grid-area: 1 / 2; }
+.rk-worklist-stamps {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 24px;
+    padding-top: 12px;
+    color: var(--rk-muted);
+    border-top: 1px solid var(--rk-edge);
+}
+.rk-worklist-stamps b { color: var(--rk-ink); font-weight: 500; }
+@media (max-width: 930px) {
+    .rk-worklist-meta { grid-template-columns: minmax(0,1fr); }
+    .rk-worklist-actions { grid-area: auto; }
+}
+@media (max-width: 560px) {
+    .rk-worklist-stats { grid-template-columns: minmax(0,1fr); gap: 8px; }
+    .rk-total { grid-template-columns: minmax(0,1fr) auto; align-items: center; }
+}
+.rk-tile-action-row {
+    display: flex; justify-content: center; margin-top: 4px;
+}
+.rk-tile-action {
+    display: inline-block;
+    color: var(--rk-link); font-size: 12px; font-weight: 600;
+    text-decoration: none; padding: 3px 8px; border-radius: 3px;
+    border: 1px solid transparent;
+}
+.rk-tile-action:hover {
+    color: var(--rk-ink); background: var(--rk-control); border-color: var(--rk-control-edge);
+    text-decoration: none;
+}
+.rk-tile-action:focus-visible,
+.rk-guide-link:focus-visible {
+    outline: 2px solid var(--rk-link); outline-offset: 2px;
+}
+
+.rk-start-strip {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px 20px; flex-wrap: wrap;
+    padding: 8px 14px;
+    background: #23272e; border-left: 3px solid #f8be34; border-radius: 3px;
+    font-size: 12px; color: var(--rk-body); line-height: 1.45;
+}
+.rk-start-strip b { color: var(--rk-warning); }
+.rk-start-strip-links { display: flex; gap: 12px; flex-wrap: wrap; }
+
+.rk-guide-link {
+    color: var(--rk-link); font-weight: 600; text-decoration: none;
+}
+.rk-guide-link:hover { color: var(--rk-ink); text-decoration: underline; }
+
+/* The dashboard owns column widths and visibility. Keep those, the native
+   editor and the executive print layout independent of the screen theme. */
+@media screen {
+    .rk-view .dashboard.view-mode {
+        font-variant-numeric: tabular-nums;
+        color: var(--rk-body);
+    }
+    .rk-view .dashboard.view-mode .dashboard-header {
+        margin-bottom: var(--rk-gap);
+        border-bottom: 1px solid var(--rk-edge);
+        padding-bottom: 10px;
+    }
+    .rk-view .dashboard.view-mode .dashboard-title {
+        font-size: 23px;
+        font-weight: 600;
+        line-height: 1.3;
+        color: var(--rk-ink);
+    }
+    .rk-view .dashboard.view-mode .dashboard-header .description {
+        color: var(--rk-muted);
+        font-size: 13px;
+        line-height: 1.5;
+        margin: 4px 0;
+        max-width: 105ch;
+    }
+    .rk-view .dashboard.view-mode .dashboard-panel {
+        background: var(--rk-surface);
+        box-shadow: inset 0 0 0 1px var(--rk-edge);
+        border-radius: 0;
+        margin-bottom: var(--rk-gap);
+    }
+    .rk-view .dashboard.view-mode .dashboard-panel .panel-title {
+        font-size: 16px;
+        line-height: 1.45;
+        font-weight: 600;
+        color: var(--rk-ink);
+        padding: 14px 16px 3px;
+        overflow-wrap: anywhere;
+    }
+    .rk-view .dashboard.view-mode .dashboard-panel .panel-body.html {
+        padding: 12px 16px;
+    }
+    /* Full-width custom pages already draw their own sections and gutters. */
+    .rk-view .dashboard.view-mode .dashboard-panel:has(
+        #rk-capacity, #riskability-admin, #riskability-sources-admin, #rk-routes,
+        .rk-card, .rk-worklist-meta, .rk-exec-card, .rk-ai-summary, .rk-start-strip
+    ) {
+        background: transparent;
+        box-shadow: none;
+    }
+    .rk-view .dashboard.view-mode .panel-body.html:has(
+        #rk-capacity, #riskability-admin, #riskability-sources-admin, #rk-routes,
+        .rk-card, .rk-worklist-meta, .rk-exec-card, .rk-ai-summary, .rk-start-strip
+    ) {
+        padding: 0;
+    }
+    .rk-view .dashboard.view-mode .fieldset .input > label {
+        font-size: 12px;
+        color: var(--rk-body);
+        line-height: 1.45;
+        font-weight: 500;
+    }
+    .rk-view .dashboard.view-mode .panel-body.html a:not([class]) {
+        color: var(--rk-link);
+    }
+    .rk-view .rk-help-toggle.is-on .rk-help-switch { background: var(--rk-link); }
+    .rk-view .rk-help-bar { margin: 6px 0 0; }
+    .rk-view .rk-status { margin-bottom: 0; overflow-wrap: anywhere; }
+    .rk-view .rk-status + .rk-status { margin-top: 10px; }
+    .rk-view .rk-status.rk-help-note:not(.rk-warn):not(.rk-bad):not(.rk-good) {
+        color: var(--rk-muted);
+        font-size: 12px;
+        line-height: 1.5;
+        background: transparent;
+        border-left: 2px solid var(--rk-edge);
+        padding: 3px 12px;
+        margin: 0;
+    }
+    .rk-view .rk-status.rk-help-note b { font-weight: 600; }
+    .rk-view .rk-status.rk-good { border-color: var(--rk-good); }
+    .rk-view .rk-status:is(.rk-warn,.rk-good,.rk-bad) > b:first-child::before,
+    .rk-view .rk-src-badge:is(.rk-src-badge-good,.rk-src-badge-warn,.rk-src-badge-bad)::before {
+        display: inline-block;
+        content: "";
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: currentColor;
+        margin-right: 7px;
+        vertical-align: 1px;
+    }
+    .rk-view :is(.rk-card,.rk-exc-dialog,.rk-step,.rk-node,.rk-exec-card,.rk-ai-tile,
+                 .rk-src-metric,.rk-win,.rk-ident,.rk-fleet,.rk-hostcard,.rk-worklist-meta) {
+        color: var(--rk-body);
+        border: 1px solid var(--rk-edge);
+        border-radius: 0;
+        background: var(--rk-surface);
+        min-width: 0;
+        overflow-wrap: anywhere;
+    }
+    .rk-view :is(.rk-card,.rk-exec-card,.rk-ai-tile,.rk-src-metric,.rk-worklist-meta) {
+        padding: 16px 18px;
+    }
+    .rk-view .rk-card { margin-bottom: var(--rk-gap); }
+    .rk-view :is(.rk-card h3,.rk-exc-dialog h3) {
+        font-size: 16px;
+        line-height: 1.45;
+        font-weight: 600;
+        color: var(--rk-ink);
+    }
+    .rk-view :is(.rk-src-metric-label,.rk-fleet-count span,.rk-card h4,.rk-ai-label,
+                 .rk-exec-sub,.rk-exec-fact,.rk-ident-clock span,.rk-win-fact span) {
+        font-size: 12px;
+        color: var(--rk-muted);
+        letter-spacing: normal;
+        text-transform: none;
+        line-height: 1.45;
+    }
+    .rk-view :is(.rk-fleet-count b,.rk-exec-big,.rk-ai-num,.rk-src-metric-value,.rk-total b) {
+        font-size: var(--rk-number);
+        font-weight: 600;
+        line-height: 1.15;
+        letter-spacing: -.02em;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+    }
+    .rk-view .rk-src-metric-value { font-size: clamp(20px, 2vw, 30px); }
+    .rk-view .rk-ai-tile-warn { border-color: var(--rk-warning); }
+    .rk-view .rk-exec-big-alarm { color: var(--rk-danger); }
+    .rk-view .rk-exec-facts { border-color: var(--rk-edge); }
+    .rk-view .rk-step-n {
+        background: transparent;
+        color: var(--rk-link);
+        border-right: 1px solid var(--rk-edge);
+        border-radius: 0;
+        justify-content: flex-start;
+        font-size: 16px;
+    }
+    .rk-view .rk-start-strip {
+        background: var(--rk-surface);
+        border: 1px solid var(--rk-edge);
+        border-radius: 0;
+        padding: 12px 16px;
+    }
+    .rk-view .rk-start-strip b { color: var(--rk-ink); }
+    .rk-view .rk-tile-action-row { justify-content: flex-start; margin: 0; }
+    .rk-view .rk-tile-action { padding: 2px 0; border: 0; }
+    .rk-view .rk-drill-state { border-radius: 3px; }
+    .rk-view :is(.rk-table,.rk-src-table,.rk-ai-table,.rk-ai-sea-table) {
+        border: 1px solid var(--rk-edge);
+        background: var(--rk-surface);
+        font-variant-numeric: tabular-nums;
+    }
+    .rk-view :is(.rk-table,.rk-src-table,.rk-ai-table,.rk-ai-sea-table) :is(td,th) {
+        border-bottom: 1px solid var(--rk-rule);
+        padding: 9px 12px;
+    }
+    .rk-view :is(.rk-table,.rk-src-table,.rk-ai-table,.rk-ai-sea-table) th {
+        background: var(--rk-header);
+        font-size: 12px;
+        text-transform: none;
+        font-weight: 600;
+        color: var(--rk-body);
+        letter-spacing: normal;
+    }
+    .rk-view :is(.rk-table,.rk-src-table,.rk-ai-table,.rk-ai-sea-table) tbody tr:not(.is-editing):hover {
+        background: var(--rk-hover);
+    }
+    .rk-view :is(.rk-help-toggle,.rk-drill-clear,.rk-exec-print,.rk-ai-pager-btn,
+                 .rk-btn:not(.rk-btn-primary),.rk-exc-btn:not(.rk-exc-btn-primary),
+                 .rk-src-btn:not(.rk-src-btn-primary,.rk-src-btn-apply,.rk-src-btn-warn)) {
+        background: var(--rk-control);
+        border: 1px solid var(--rk-control-edge);
+        border-radius: 3px;
+        color: var(--rk-ink);
+        font-weight: 500;
+        min-height: 30px;
+        padding: 5px 11px;
+        box-sizing: border-box;
+    }
+    .rk-view :is(.rk-help-toggle,.rk-drill-clear,.rk-exec-print,.rk-ai-pager-btn,.rk-btn,
+                 .rk-exc-btn,.rk-src-btn):not(:disabled):hover {
+        background: var(--rk-selected);
+        border-color: var(--rk-link);
+        color: var(--rk-ink);
+    }
+    .rk-view :is(.rk-input,.rk-select,.rk-fw-input,.rk-exc-input,.rk-src-input):not([aria-invalid=true]) {
+        border-color: var(--rk-control-edge);
+        background: var(--rk-surface);
+        color: var(--rk-ink);
+        border-radius: 3px;
+    }
+    .rk-view .dashboard.view-mode :is(button,input,select,textarea,a,summary):focus-visible {
+        outline: 2px solid var(--rk-link);
+        outline-offset: 2px;
+    }
+    .rk-view .dashboard.view-mode input[type=checkbox] { accent-color: var(--rk-link); }
+}
+@media screen and (max-width: 760px) {
+    .rk-view .rk-start-guide, .rk-view .rk-glossary dl { grid-template-columns: 1fr; gap: 5px; }
+    .rk-view .rk-start-guide span, .rk-view .rk-glossary dd { margin-bottom: 9px; }
+    .rk-view :is(.rk-win,.rk-ident,.rk-fleet,.rk-hostcard-clocks,.rk-fw-form,.rk-facts) {
+        grid-template-columns: minmax(0,1fr);
+    }
+    .rk-view :is(.rk-card,.rk-exec-card,.rk-worklist-meta) { padding: 12px; }
 }

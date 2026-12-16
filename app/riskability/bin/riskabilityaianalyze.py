@@ -89,6 +89,25 @@ def _log(message: str) -> None:
         pass
 
 
+def _query_ids(collection, ids, fields=None):
+    """Bound each KV query URL and page through large finding cohorts."""
+    for offset in range(0, len(ids), 100):
+        group = ids[offset:offset+100]
+        query = {"cve_id": {"$in": group}}
+        seen = set()
+        while True:
+            args = dict(query=json.dumps(query), sort="_key:1", limit=500)
+            if fields:
+                args["fields"] = "_key," + fields
+            rows = collection.query(**args)
+            for row in rows:
+                seen.add(row.get("cve_id"))
+                yield row
+            if len(rows) < 500 or seen.issuperset(group):
+                break
+            query["_key"] = {"$gt": rows[-1]["_key"]}
+
+
 def _upsert(kv, docs):
     """Upsert verdict documents through the KV Store's batch_save.
 
@@ -247,7 +266,12 @@ class RiskabilityAIAnalyzeCommand(EventingCommand):
         timeout = int(cfg["request_timeout"])
         workers = max(1, int(cfg["t2_concurrency"]))
         max_tokens = int(cfg["t2_max_tokens"])
-        budget = max(1, int(cfg["candidate_cap"]))
+        # EventingCommand calls transform once per input chunk. The cap and
+        # deduplication apply to the entire dispatch, including all chunks.
+        if not hasattr(self, "_seen_cves"):
+            self._seen_cves = set()
+            self._budget_remaining = max(1, int(cfg["candidate_cap"]))
+        budget = self._budget_remaining
         bert_url = (cfg.get("bert_url") or "").strip()
 
         salt = self._sig_salt()
@@ -268,7 +292,8 @@ class RiskabilityAIAnalyzeCommand(EventingCommand):
         # a human decides whether the change was material enough to bump
         # SIG_SCHEMA_VERSION. One extra request per run, not per CVE.
         stamped = (cfg.get("endpoint_fingerprint") or "").strip()
-        if stamped:
+        if stamped and not getattr(self, "_fingerprint_checked", False):
+            self._fingerprint_checked = True
             live = ai_config.endpoint_fingerprint(
                 url, auth_type, username, secret, model, verify, timeout)
             if live and live != stamped:
@@ -298,7 +323,7 @@ class RiskabilityAIAnalyzeCommand(EventingCommand):
         # verdicts already paid for. A row with no cve_id cannot be keyed,
         # cached or joined back to a finding, so it is passed through rather
         # than spending a model call on a verdict nothing can ever read.
-        deduped, unkeyed, seen = [], [], set()
+        deduped, unkeyed, seen = [], [], self._seen_cves
         for rec in records:
             cve_id = rec.get("cve_id")
             if not cve_id:
@@ -316,9 +341,8 @@ class RiskabilityAIAnalyzeCommand(EventingCommand):
         if cve_ids_needing_context:
             try:
                 fs = self.service.kvstore["riskability_findings_state"].data
-                q = json.dumps({"cve_id": {"$in": cve_ids_needing_context}})
                 finding_map = {}
-                for row in fs.query(**{"query": q}):
+                for row in _query_ids(fs, cve_ids_needing_context, "cve_id,title,package,severity,epss,kev_added"):
                     cid = row.get("cve_id")
                     if cid and cid not in finding_map:
                         finding_map[cid] = row
@@ -351,11 +375,7 @@ class RiskabilityAIAnalyzeCommand(EventingCommand):
         cve_ids = [r.get("cve_id") for r in records if r.get("cve_id")]
         if cve_ids:
             try:
-                query = json.dumps({"cve_id": {"$in": cve_ids}})
-                # splunklib 3.0: the REST query param goes as a KEYWORD.
-                # Positionally this raises TypeError, which silently
-                # emptied the cache on every run.
-                for row in kv.query(**{"query": query}):
+                for row in _query_ids(kv, cve_ids):
                     cached[row.get("cve_id")] = row
             except Exception:
                 cached = {}
@@ -365,7 +385,7 @@ class RiskabilityAIAnalyzeCommand(EventingCommand):
         for rec in records:
             cve_id = rec.get("cve_id")
             hit = cached.get(cve_id)
-            if hit and hit.get("sig") == rec.get("rk_sig"):
+            if ai_config.reusable_verdict(hit, rec.get("rk_sig"), time.time()):
                 row = dict(rec)
                 for f in VERDICT_FIELDS:
                     row[f] = hit.get(f)
@@ -416,6 +436,7 @@ class RiskabilityAIAnalyzeCommand(EventingCommand):
 
         # ---- budget-bounded model calls ---------------------------------
         llm_rows, deferred = to_analyse[:budget], to_analyse[budget:]
+        self._budget_remaining -= len(llm_rows)
         if llm_rows:
             def analyse(rec):
                 # The classifier URL is the configured one, attached to a

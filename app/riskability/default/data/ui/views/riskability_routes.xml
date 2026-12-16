@@ -1,464 +1,339 @@
-<form version="1.1" theme="dark" script="riskability_help.js" stylesheet="application.css">
+<form version="1.1" theme="dark" script="riskability_help.js,riskability_routes.js" stylesheet="application.css,riskability_routes.css">
   <label>Routes</label>
-  <description>The jumps a permitted flow has actually been seen to make: from a declared entry point to a host, from that host onward, and what is listening where it lands.</description>
+  <description>Trace permitted traffic from entry networks to internal services. Each connection is a separate observation.</description>
 
-  <!-- Whether there is anything to draw, decided from the data and not from a
-       setting. The edge macro resolves to nothing until an administrator
-       configures the firewall source, and a configured source can still yield
-       no edges. Both are stated to the reader in their own words; neither is
-       shown as an empty graph. -->
+  <!-- Read the scheduled snapshots only, even when checking coverage. -->
   <search id="rk_fw_state">
-    <query>| `riskability_fw_edges`
-| stats count AS edges
-| append [| inputlookup riskability_netevidence_lookup | stats count AS ledger, count(eval(coverage_state="no firewall data")) AS nofw]
-| stats max(edges) AS edges, max(ledger) AS ledger, max(nofw) AS nofw
-| eval edges = coalesce(edges, 0), ledger = coalesce(ledger, 0), nofw = coalesce(nofw, 0)
-| eval state = case(edges == 0 AND (ledger == 0 OR nofw == ledger), "unconfigured", edges == 0, "empty", 1=1, "ready")</query>
-    <earliest>-30d</earliest>
-    <latest>now</latest>
+    <query>| inputlookup riskability_routeedges_lookup
+| stats count AS edges max(walked_at) AS walked
+| append [| inputlookup riskability_netevidence_lookup | stats count AS ledger count(eval(coverage_state="no firewall data")) AS nofw max(fw_last_event) AS latest_flow]
+| stats max(edges) AS edges max(walked) AS walked max(ledger) AS ledger max(nofw) AS nofw max(latest_flow) AS latest_flow
+| eval state=case(edges&gt;0,"ready",ledger==0 OR nofw==ledger,"unconfigured",true(),"empty"),
+       window_days=`riskability_fw_lookback_days`, stamp=if(walked&gt;0,strftime(walked,"%d %b %Y %H:%M"),"unavailable"),
+       delay=if(edges&gt;0 AND (isnull(walked) OR now()-walked&gt;7200 OR isnull(latest_flow) OR now()-latest_flow&gt;86400*`riskability_fw_stale_days`),1,0)</query>
     <done>
       <condition match="$result.state$ == &quot;ready&quot;">
-        <set token="fw_ready">1</set>
-        <unset token="fw_unconfigured"></unset>
-        <unset token="fw_empty"></unset>
+        <set token="rk_window_days">$result.window_days$</set>
+        <set token="fw_ready">1</set><set token="walk_when">$result.stamp$</set><set token="walk_delay">$result.delay$</set>
+        <unset token="fw_empty"></unset><unset token="fw_unconfigured"></unset>
       </condition>
       <condition match="$result.state$ == &quot;empty&quot;">
+        <set token="rk_window_days">$result.window_days$</set>
         <set token="fw_empty">1</set>
-        <unset token="fw_ready"></unset>
-        <unset token="fw_unconfigured"></unset>
+        <unset token="fw_ready"></unset><unset token="fw_unconfigured"></unset>
       </condition>
       <condition>
+        <set token="rk_window_days">$result.window_days$</set>
         <set token="fw_unconfigured">1</set>
-        <unset token="fw_ready"></unset>
-        <unset token="fw_empty"></unset>
+        <unset token="fw_ready"></unset><unset token="fw_empty"></unset>
       </condition>
     </done>
   </search>
-
-  <init>
-    <set token="chain_labels">c0:entry point,c1:hop 1</set>
-  </init>
-
-  <!-- The chain's columns are hops, and how many there are depends on the
-       data, so the column labels are computed: entry, then one label per hop
-       up to the deepest. -->
-  <!-- The column labels come from the chain search itself (its done handler
-       below), so the hop columns are exactly the hops the drawn chain has.
-       A separate depth search used to count hops over every entry point and
-       every host, and labelled three hop columns for an entry that reaches
-       one, which left the right-hand columns empty. -->
-
-  <row depends="$fw_unconfigured$">
-    <panel>
-      <html>
-        <div class="rk-status rk-warn" style="margin:0;">
-          <b>No firewall data source has been configured, so there are no routes to draw.</b>
-          <span>This page draws the jumps a permitted flow has been seen to make,
-          from the firewall's own logs. Nothing here is measured on the hosts, so
-          without a firewall source the app cannot say anything about the network
-          and shows nothing rather than guessing. Exposure on the other pages is
-          unaffected: it is measured from how each process bound its socket.</span>
-          <span>An administrator configures the source in <b>Riskability
-          Configuration, Firewall data source</b>: the index and field names, and
-          the entry points (the internet, an admin network) that a route can start
-          from. Until then every Network evidence row reads <i>unknown</i>, which
-          is correct.</span>
-        </div>
-      </html>
-    </panel>
-  </row>
-
-  <row depends="$fw_empty$">
-    <panel>
-      <html>
-        <div class="rk-status rk-warn" style="margin:0;">
-          <b>A firewall source is configured, but it yielded no permitted edges in the last 30 days.</b>
-          <span>Either the source holds no permitted flows yet, or the field mapping
-          does not match the events. An administrator can run <i>Test source</i>
-          on the Firewall data source page to see which. Nothing is drawn until an
-          edge exists, because an empty graph and a quiet network look the same.</span>
-        </div>
-      </html>
-    </panel>
-  </row>
-
+  <row depends="$fw_unconfigured$"><panel><html>
+    <div class="rk-status rk-warn"><b>No usable firewall evidence yet.</b> Check the firewall data source, declared entry networks and the last assessment. Missing evidence cannot establish isolation.</div>
+  </html></panel></row>
+  <row depends="$fw_empty$"><panel><html>
+    <div class="rk-status rk-warn"><b>The last route snapshot contains no mapped connections.</b> Check permitted events, address ownership and the hourly walk in Network evidence.</div>
+  </html></panel></row>
   <fieldset submitButton="false" depends="$fw_ready$">
     <input type="dropdown" token="entry_filter" searchWhenChanged="true">
       <label>Entry point</label>
       <choice value="*">Any entry point</choice>
       <search>
-        <query>| `riskability_fw_entry_points` | table entry_name, entry_cidr</query>
+        <query>| `riskability_fw_entry_points` | eval entry_cidr=case(match(entry_cidr,"/"),entry_cidr,match(entry_cidr,":"),entry_cidr."/128",true(),entry_cidr."/32") | table entry_name, entry_cidr</query>
       </search>
       <fieldForLabel>entry_name</fieldForLabel>
       <fieldForValue>entry_cidr</fieldForValue>
       <default>*</default>
     </input>
     <input type="text" token="host_filter" searchWhenChanged="true">
-      <label>Host (blank for all)</label>
+      <label>Host or pattern</label>
       <default>*</default>
       <initialValue>*</initialValue>
     </input>
-    <!-- The page opens on the jumps that matter and on a bounded number of
-         hosts, because an estate of thousands draws as a wall otherwise. The
-         default is the CVE-enabled graph: every jump an attacker could take
-         with a CVE alone, which is the question the page exists to answer.
-         The other two widen it. The cap keeps the best hosts per hop, best
-         meaning the worst incoming jump, and the line under the graph says
-         how many were left out. -->
     <input type="dropdown" token="show" searchWhenChanged="true">
       <label>Show</label>
-      <choice value="cve">CVE-enabled jumps</choice>
-      <choice value="cve,foothold,unrated">Jumps a CVE could help with</choice>
-      <choice value="all">Every observed jump</choice>
-      <default>cve</default>
-      <initialValue>cve</initialValue>
+      <choice value="cve">Network exposure</choice>
+      <choice value="cve,foothold,unrated">Include conditional and unrated</choice>
+      <choice value="all">All permitted connections</choice>
+      <default>all</default>
+      <initialValue>all</initialValue>
     </input>
     <input type="dropdown" token="top" searchWhenChanged="true">
-      <label>Hosts per hop</label>
+      <label>Hosts per hop (map)</label>
       <choice value="10">10</choice>
       <choice value="25">25</choice>
       <choice value="50">50</choice>
       <choice value="100">100</choice>
-      <choice value="0">Every host</choice>
+      <choice value="0">All within map limits</choice>
       <default>25</default>
       <initialValue>25</initialValue>
     </input>
   </fieldset>
-
-  <!-- When the walk last ran, and how big the graph it wrote is. The page
-       reads the walk's collections and never the firewall index; a reader
-       deserves to know how old what they are looking at is. -->
-  <search id="rk_walk_state">
-    <query>| inputlookup riskability_routeedges_lookup
-| stats count AS edges, dc(dst) AS hosts, max(walked_at) AS walked_at
-| eval walked = if(isnotnull(walked_at) AND walked_at > 0, strftime(walked_at, "%Y-%m-%d %H:%M"), "never")</query>
-    <earliest>0</earliest>
-    <latest>now</latest>
-    <done>
-      <set token="walk_edges">$result.edges$</set>
-      <set token="walk_hosts">$result.hosts$</set>
-      <set token="walk_when">$result.walked$</set>
-    </done>
+  <search id="rk_segment_check">
+    <query>| riskabilitysubnets criteria=$seg_request|s$
+| eval stale_days=`riskability_fw_stale_days`</query>
+    <earliest>0</earliest><latest>now</latest>
   </search>
-
-  <row depends="$fw_ready$">
-    <panel>
-      <title>Possible jumps, as the firewall has seen them</title>
-      <viz type="riskability.riskability_chart">
-        <search>
-          <!-- Entry points on the left, then one column per hop. Every edge
-               is a jump: a permitted flow the firewall saw land on a host,
-               and the label on it names the port it landed on and the
-               software listening there. There used to be two more columns
-               on the right, "software listening" and "open findings", fed
-               by every port on every host; with a jump on each hop that put
-               the first hop's nginx and the fourth hop's samba side by side
-               in one column, with nothing to say which jump each belonged
-               to. The software belongs to the jump, so it is drawn on the
-               jump: the label names the best port's software, the tooltip
-               lists every port the jump was seen on and what is open behind
-               each, and a click on the jump opens those findings below.
-
-               The edges come from the walk's collection, positioned and
-               graded by the hourly job; riskabilitywalk in view mode
-               re-walks them for the chosen entry point, keeps the chains
-               through the chosen host, drops the classes not shown and caps
-               the hosts per hop. What listens comes from the listeners
-               roll-up through lookup, one row per host and port, which has
-               no row ceiling. Nothing here reads the firewall index: on an
-               estate of thousands that is the difference between a page and
-               a job. -->
-          <query>| inputlookup riskability_routeedges_lookup
-| riskabilitywalk mode=view entry=$entry_filter|s$ host=$host_filter|s$ top=$top|s$ classes=$show|s$
-| eval rk_p = split(ports, ",")
+  <search id="rk_build_destination">
+    <query>| riskabilitysubnets criteria=$build_destination|s$ grace_days=`riskability_fw_identity_grace_days`
+| eval receipt=request, window_start=strftime(since,"%d %b %Y %H:%M"), window_end=strftime(through,"%d %b %Y %H:%M"), last_seen=if(latest&gt;0,strftime(latest,"%d %b %Y %H:%M"),"—"), stale=if(latest&gt;0 AND now()-latest&gt;86400*`riskability_fw_stale_days`,1,0)</query>
+    <earliest>0</earliest><latest>now</latest>
+  </search>
+  <row><panel><html>
+    <div id="rk-segments" role="region" aria-label="Subnet check">Loading subnet controls…</div>
+    <div class="rk-status rk-help-note">Check two non-overlapping networks or individual addresses. The check uses all permitted IP observations, independent of the entry map and its filters. It stops when traffic first enters the destination subnet and never joins different addresses of a host. Each qualifying IP counts once.
+    <span>The Open CVE requirement counts network exposure only. It requires an open host finding on the listener package and version, with matching address ownership, bind, protocol and port. Accepted findings count. Unattributed traffic can support the unrestricted check. Multiple CVEs on a single hop count as one hop.</span></div>
+  </html></panel></row>
+  <!-- Page inventory identities, independent of edge counts and map filters.
+       Subnet selection filters inventory only. It never substitutes one host for another. -->
+  <search id="rk_build_nodes">
+    <query>| `riskability_fw_entry_points`
+| eval node=case(match(entry_cidr,"/"),entry_cidr,match(entry_cidr,":"),entry_cidr."/128",true(),entry_cidr."/32")
+| fields node entry_name
+| inputlookup append=true strict=true riskability_hoststate_lookup
+| fields node entry_name hostname
+| inputlookup append=true strict=true riskability_hostaddr_lookup
+| fields node entry_name hostname address claimants
+| eval request=$build_nodes|s$, term=lower(json_extract_exact(request,"term")), subnet=json_extract_exact(request,"subnet"),
+       category=if(isnotnull(node),"Entry network","Host"), node=coalesce(node,hostname)
+| where isnotnull(node) AND node!="" AND node!="__meta" AND node!="__fleet__" AND (isnull(address) OR tonumber(claimants)==1)
+    AND isnull(json_extract_exact(json_extract_exact(request,"used"),node))
+    AND (category=="Host" OR json_extract_exact(request,"entries")==1)
+    AND (subnet=="" OR (isnotnull(address) AND cidrmatch(subnet,address)))
+| eval haystack=lower(node." ".coalesce(entry_name,"")." ".coalesce(address,""))
+| where term=="" OR mvcount(split(haystack,term))&gt;1
+| stats first(entry_name) AS label min(address) AS sample count(address) AS addresses BY category node
+| eventstats count AS total
+| sort 0 category node
+| streamstats count AS n
+| eval start=10*tonumber(json_extract_exact($build_nodes|s$,"page"))
+| where n&gt;start AND n&lt;=start+10
+| table node category label sample addresses total
+| appendpipe [| stats count | where count==0 | eval total=0]
+| eval receipt=json_extract_exact($build_nodes|s$,"receipt")</query>
+    <earliest>0</earliest><latest>now</latest>
+  </search>
+  <search id="rk_build_page">
+    <query>| inputlookup strict=true riskability_routeports_lookup
+| fields src dst port protocol kind
+| inputlookup append=true strict=true riskability_routelisteners_lookup
+| eval request=$build_page|s$, direction=json_extract_exact(request,"direction"),
+    anchor=json_extract_exact(request,"anchor"),
+    fport=json_extract_exact(request,"port"), ffrom=lower(json_extract_exact(request,"from")),
+    fto=lower(json_extract_exact(request,"to")), dst=coalesce(dst,hostname)
+| where direction=="after" OR isnotnull(src)
+| eval src=if(direction=="after",anchor,src), dst=if(direction=="before",anchor,dst),
+       port=if(direction=="before","*",tostring(port)), protocol=if(direction=="before","unknown",protocol)
+| where src!=dst AND (fport=="" OR port==fport)
+    AND (ffrom=="" OR mvcount(split(lower(src),ffrom))&gt;1 OR lower(src)==ffrom)
+    AND (fto=="" OR mvcount(split(lower(dst),fto))&gt;1 OR lower(dst)==fto)
+| stats values(protocol) AS protocols BY src dst port
+| eval request=$build_page|s$, term=lower(json_extract_exact(request,"term")), protocol=mvjoin(protocols,"/"),
+       skip=json_extract_exact(request,"used")
+| where isnull(json_extract_exact(skip,if(json_extract_exact(request,"direction")=="before",src,dst)))
+| lookup riskability_routelisteners_lookup hostname AS dst port OUTPUT packages AS names
+| eval software=mvjoin(mvdedup(names),", "), haystack=lower(src." ".dst." ".port." ".coalesce(software,""))
+| where term=="" OR mvcount(split(haystack,term))&gt;1
+| eventstats count AS total
+| sort 0 src dst port
+| streamstats count AS n
+| eval start=10*tonumber(json_extract_exact(request,"page"))
+| where n&gt;start AND n&lt;=start+10
+| table src dst port protocol software total
+| appendpipe [| stats count | where count==0 | eval total=0]
+| eval receipt=json_extract_exact($build_page|s$,"receipt")</query>
+    <earliest>0</earliest><latest>now</latest>
+  </search>
+  <search id="rk_host_page">
+    <query>| inputlookup strict=true riskability_routeports_lookup
+| eval rf=$host_criteria|s$, a=lower(json_extract_exact(rf,"from")), b=lower(json_extract_exact(rf,"to")), p=json_extract_exact(rf,"port")
+| where (a=="" OR like(lower(src),"%".replace(replace(a,"%","\\%"),"_","\\_")."%")) AND (b=="" OR like(lower(dst),"%".replace(replace(b,"%","\\%"),"_","\\_")."%")) AND (p=="" OR tostring(port)==p)
+| stats dc(port) AS services sum(sessions) AS sessions max(edge_last_seen) AS seen BY src dst
+| eventstats count AS total
+| sort 0 src dst
+| streamstats count AS n
+| eval start=25*(tonumber(json_extract_exact($host_criteria|s$,"page"))-1)
+| where n&gt;start AND n&lt;=start+25
+| eval seen=strftime(seen,"%d %b %Y %H:%M")
+| table src dst services sessions seen total</query>
+    <earliest>0</earliest><latest>now</latest>
+  </search>
+  <search id="rk_build_check">
+    <query>| inputlookup strict=true riskability_routeports_lookup
+| eval rf=json_extract_exact(json_extract_exact($build_check|s$,"pairs"),src)
+| where isnotnull(rf) AND dst==json_extract_exact(rf,"dst")
+| head 5001
+| eval hop=json_extract_exact(rf,"hop"), src_kind=kind, rk_p=tostring(port), port_sessions=sessions, port_protocol=protocol, port_seen=edge_last_seen
+| eventstats count AS n_ports sum(port_sessions) AS sessions max(rk_rank) AS strength max(port_seen) AS last BY src dst
+| lookup riskability_routelisteners_lookup hostname AS dst port AS rk_p protocol AS port_protocol OUTPUT packages AS software rk_open AS exposure_count rk_n_wire AS network_count rk_hop_class AS port_class rk_kev AS kev rk_top AS tier walked_at AS listener_at
+| eval software=mvjoin(software,", "), port_class=coalesce(port_class,"unmapped"), rk_class=case(strength==3,"cve",strength==2,"foothold",strength==1,"unrated",true(),"permitted"),
+       seen=strftime(port_seen,"%d %b %Y %H:%M"), edge_date=strftime(last,"%d %b %Y %H:%M"), historic=if(now()-port_seen&gt;86400*`riskability_fw_fresh_days`,1,0)
+| sort 0 hop - rk_rank - port_sessions
+| table src dst hop src_kind rk_class port rk_p n_ports sessions edge_date port_sessions port_protocol seen historic software exposure_count network_count port_class kev tier port_seen collected_at listener_at
+| appendpipe [| stats count | where count==0 | eval empty=1]
+| eval receipt=json_extract_exact($build_check|s$,"receipt")</query>
+    <earliest>0</earliest><latest>now</latest>
+  </search>
+  <search id="rk_host_order">
+    <query>| inputlookup strict=true riskability_routeports_lookup
+| eval rf=json_extract_exact($host_order|s$,src)
+| where isnotnull(rf) AND dst==json_extract_exact(rf,"dst")
+| head 5001
+| eval hop=json_extract_exact(rf,"hop"), src_kind=kind, rk_p=tostring(port), port_sessions=sessions, port_protocol=protocol, port_seen=edge_last_seen
+| eventstats count AS n_ports sum(port_sessions) AS sessions max(rk_rank) AS strength max(port_seen) AS last BY src dst
+| lookup riskability_routelisteners_lookup hostname AS dst port AS rk_p protocol AS port_protocol OUTPUT packages AS software rk_open AS exposure_count rk_n_wire AS network_count rk_hop_class AS port_class rk_kev AS kev rk_top AS tier walked_at AS listener_at
+| eval software=mvjoin(software,", "), port_class=coalesce(port_class,"unmapped"), rk_class=case(strength==3,"cve",strength==2,"foothold",strength==1,"unrated",true(),"permitted"),
+       seen=strftime(port_seen,"%d %b %Y %H:%M"), edge_date=strftime(last,"%d %b %Y %H:%M"), historic=if(now()-port_seen&gt;86400*`riskability_fw_fresh_days`,1,0)
+| sort 0 hop - rk_rank - port_sessions
+| table src dst hop src_kind rk_class port rk_p n_ports sessions edge_date port_sessions port_protocol seen historic software exposure_count network_count port_class kev tier port_seen collected_at listener_at</query>
+    <earliest>0</earliest><latest>now</latest>
+  </search>
+  <row><panel><html>
+    <details id="rk-host-check"><summary>Search all host connections or check a host list</summary>
+      <div class="rk-status rk-help-note">Search the complete hourly host and port inventory, including host connections outside the entry map. The port filter narrows the table. Inspecting a pair loads every port on it. Paste host names in order to verify each connection without inferring any missing step.</div>
+      <div class="rh-search"></div>
+    </details>
+  </html></panel></row>
+  <!-- The map and its exportable connection ledger share exactly the same rows.
+       Keep the whole connection and the individual service measurements separate. -->
+  <search id="rk_route_map">
+    <query>| inputlookup riskability_routeedges_lookup
+| riskabilitywalk mode=view entry=$entry_filter|s$ host=$host_filter|s$ top=$top|s$ classes=$show|s$ max_hops=10
+| eval rk_p=split(ports,",")
+| eval service_count=mvcount(rk_p)
+| eventstats sum(service_count) AS map_count
+| streamstats sum(service_count) AS through
+| where through&lt;=5000
 | mvexpand rk_p
-| lookup riskability_routelisteners_lookup hostname AS dst, port AS rk_p OUTPUT packages AS rk_sw, rk_summary AS rk_sum
-| eval rk_sw = coalesce(mvjoin(rk_sw, ", "), "nothing the inventory knows of")
-| eval rk_line = "port " . rk_p . ": " . coalesce(rk_sum, rk_sw . ", nothing open")
-| eval rk_best_sw = if(rk_p == port, rk_sw, null()), rk_order = if(rk_p == port, 0, 1)
-| sort 0 src, dst, rk_order, rk_p
-| stats first(src_kind) AS src_kind, first(hop) AS hop, first(port) AS port, first(protocol) AS protocol, first(sessions) AS sessions, first(n_ports) AS n_ports, first(ports) AS ports, first(rk_class) AS rk_class, first(dst_mark) AS dst_mark, first(rk_total_hosts) AS rk_total, first(rk_shown_hosts) AS rk_shown, first(rk_hidden_hosts) AS rk_hidden, values(rk_best_sw) AS rk_best_sw, list(rk_line) AS rk_lines BY src, dst
-| eval rk_best_sw = coalesce(mvindex(rk_best_sw, 0), "unknown listener")
-| eval edge_label = protocol . "/" . port . " · " . rk_best_sw . if(n_ports &gt; 1, " +" . (n_ports - 1), "")
-| eval edge_note = sessions . " sessions" . if(n_ports &gt; 1, " over " . n_ports . " ports", "") . " · " . mvjoin(rk_lines, " · ")
-| eval edge_point = dst . " · port" . if(n_ports &gt; 1, "s ", " ") . replace(ports, ",", ", "), edge_point_kind = "port"
-| eval source_kind = if(src_kind == "entry", "0:entry", (hop - 1) . ":host"), target_kind = hop . ":host"
-| eventstats max(hop) AS rk_maxhop, max(rk_total) AS rk_total, max(rk_shown) AS rk_shown, max(rk_hidden) AS rk_hidden
-| eval rk_labels = "c0:entry point,c1:hop 1" . if(rk_maxhop &gt;= 2, ",c2:hop 2", "") . if(rk_maxhop &gt;= 3, ",c3:hop 3", "") . if(rk_maxhop &gt;= 4, ",c4:hop 4", "") . if(rk_maxhop &gt;= 5, ",c5:hop 5", "")
-| rename src AS source, dst AS target, sessions AS value, rk_class AS edge_class, dst_mark AS node_mark
-| fields source, source_kind, target, target_kind, value, edge_label, edge_class, node_mark, edge_note, edge_point, edge_point_kind, rk_labels, rk_total, rk_shown, rk_hidden</query>
-          <earliest>-30d</earliest>
-          <latest>now</latest>
-          <done>
-            <condition match="isnotnull($result.rk_labels$)">
-              <set token="chain_labels">$result.rk_labels$</set>
-              <set token="rk_total">$result.rk_total$</set>
-              <set token="rk_shown">$result.rk_shown$</set>
-              <set token="rk_hidden">$result.rk_hidden$</set>
-            </condition>
-          </done>
-</search>
-        <option name="riskability.riskability_chart.chartType">chaingraph</option>
-        <!-- Columns are HOPS, not kinds. A host reached straight from an entry
-             point sits in column 1; a host it reaches sits in column 2; and so
-             on. The labels below name the columns by position; the kinds after
-             the colon give colours. -->
-        <option name="riskability.riskability_chart.chainKinds">$chain_labels$</option>
-        <option name="riskability.riskability_chart.valueLabel">sessions</option>
-        <!-- The panel grows with its densest hop: forty pixels per host, so
-             a bubble, its name and the port label on the jump beside it have
-             room, up to a ceiling past which names start to be dropped. The
-             height below is the floor for a small graph, not the size. -->
-        <option name="riskability.riskability_chart.chainPitch">40</option>
-        <option name="riskability.riskability_chart.emptyText">Nothing to draw for this choice. With "CVE-enabled jumps" shown, that means no observed jump from an entry point lands on a listener with a finding usable over the network; widen Show to see the rest. If every choice is empty, the walk has not run yet or edges exist but none from a declared entry point has resolved to a host and port in the inventory. Either no entry point is declared, or the addresses the firewall logged are not ones the inventory has seen a host hold. The Network evidence page's "where the app refused to name a host" panel says which.</option>
-        <option name="height">480</option>
-        <!-- A click selects a point and opens the findings behind it in the
-             panel below, on this page. A click on a jump selects the ports
-             it landed on, so the findings shown are the ones behind that
-             jump and not everything observed on the host. It deliberately does NOT rewrite the
-             host filter: the first version did, and a click on the findings
-             node set the host filter to "8 open, worst P2", which matched
-             nothing and emptied the whole graph. -->
-        <drilldown>
-          <!-- An entry point has no findings; the question it raises is
-               "what does this boundary reach", and the answer is the graph
-               narrowed to it, which is what the dropdown does. Every other
-               kind opens the findings behind the point below. -->
-          <!-- The chart reports a node's kind as the row named it, "1:host"
-               with the column in front, and a jump's as "port" outright. The
-               entry test matches on the suffix for that reason, and the
-               findings search below strips the prefix itself; a version that
-               compared the prefixed value matched nothing and the panel said
-               "No results found" for every click. -->
-          <condition match="match($row.node_kind$, &quot;entry$&quot;)">
-            <set token="entry_filter">$row.node$</set>
-            <set token="form.entry_filter">$row.node$</set>
-            <unset token="sel_node"></unset>
-            <unset token="sel_kind"></unset>
-          </condition>
-          <condition>
-            <set token="sel_node">$row.node$</set>
-            <set token="sel_kind">$row.node_kind$</set>
-          </condition>
-        </drilldown>
-      </viz>
-      <html>
-        <div class="rk-route-status" style="margin:6px 0 0;font-size:12px;color:#9aa4ae;">
-          Drawn from the walk at $walk_when$: $walk_edges$ observed jumps across $walk_hosts$ hosts. Showing $rk_shown$ of $rk_total$ hosts; $rk_hidden$ not drawn for this choice of jumps, host and cap. Each host-to-host jump is labelled with the port it landed on and the software listening there; a jump from an entry point shows its label on hover, since a fan of them would overprint. Hover any jump for every port and what is open behind each, click it for the findings.
-        </div>
-        <div class="rk-exec-legend" style="display:flex;flex-wrap:wrap;gap:6px 22px;margin:8px 0 0;font-size:12px;color:#c3cbd1;">
-          <span><span style="display:inline-block;width:28px;border-top:3px solid #dc4e41;vertical-align:middle;margin-right:7px;"></span>CVE-enabled: a jump a CVE alone can make</span>
-          <span><span style="display:inline-block;width:28px;border-top:3px solid #f8be34;vertical-align:middle;margin-right:7px;"></span>needs a foothold: reachable, but wants credentials or a click</span>
-          <span><span style="display:inline-block;width:28px;border-top:3px dashed #f8be34;vertical-align:middle;margin-right:7px;"></span>unrated: an open finding has no CVSS vector</span>
-          <span><span style="display:inline-block;width:28px;border-top:3px dashed #8fa3b5;vertical-align:middle;margin-right:7px;"></span>permitted only: needs a zero-day or permissions</span>
-          <span><span style="display:inline-block;width:12px;height:12px;border-radius:50%;background:#f8be34;border:3px solid #dc4e41;vertical-align:middle;margin-right:7px;"></span>host reachable from an entry point on CVEs alone</span>
-        </div>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
-          <b>A jump here is a permitted flow the firewall logged, and its colour is what an attacker would need to take it.</b>
-          <span>Every jump is graded from the open findings on the software listening
-          where it lands, using the CVSS vector: reachable over the network with no
-          privileges and no user action, with a high impact on confidentiality or
-          integrity, is <i>CVE-enabled</i>; reachable but wanting
-          credentials or a click <i>needs a foothold</i>; and a flow onto a listener
-          with nothing usable over the network is <i>permitted only</i>, which means
-          the jump needs a zero-day or permissions the firewall knows nothing about.
-          A red ring marks a host an attacker can reach from an entry point on
-          CVE-enabled jumps all the way; the first jump of any other colour is where
-          the CVE-only path stops. The software belongs to the jump, not to a column
-          of its own: a chain through nginx, then PostgreSQL, then Kerberos names each
-          on the jump that reaches it. Widths are sessions; a thin edge is still a
-          path. CVE-enabled means possible, not proven: nothing here was exploited.</span>
-        </div>
-      </html>
-    </panel>
-  </row>
-
-  <row depends="$fw_ready$">
+| head 5000
+| lookup riskability_routeports_lookup src dst port AS rk_p OUTPUT sessions AS port_sessions protocol AS port_protocol edge_last_seen AS port_seen collected_at
+| lookup riskability_routelisteners_lookup hostname AS dst port AS rk_p protocol AS port_protocol OUTPUT packages AS software rk_open AS exposure_count rk_n_wire AS network_count rk_hop_class AS port_class rk_kev AS kev rk_top AS tier walked_at AS listener_at
+| eval software=mvjoin(software,", "), port_class=coalesce(port_class,"unmapped"),
+       seen=if(port_seen&gt;0,strftime(port_seen,"%d %b %Y %H:%M"),"Unavailable"),
+       historic=if(port_seen&gt;0 AND now()-port_seen&gt;86400*`riskability_fw_fresh_days`,1,0),
+       edge_date=if(edge_last_seen&gt;0,strftime(edge_last_seen,"%d %b %Y %H:%M"),"Unavailable")
+| table src dst hop src_kind rk_class port ports rk_p n_ports sessions edge_date port_sessions port_protocol seen historic software exposure_count network_count port_class kev tier rk_total_hosts rk_shown_hosts rk_hidden_hosts map_count port_seen collected_at listener_at rk_capped_hosts rk_filtered_hosts rk_walked_at rk_mixed_walked_at</query>
+    <earliest>0</earliest><latest>now</latest>
+  </search>
+  <row><panel>
+    <html>
+      <div id="rk-routes" role="region" aria-label="Network routes"><div class="rr-message" role="status">Loading the route snapshot…</div></div>
+      <div class="rk-status rk-help-note">
+        <b>Choose what to review.</b> Use Find connections to search the loaded snapshot by host, service or port. Apply filters to keep the matches and their upstream context on the map. The connection table below keeps the original dashboard filters.
+        <span>In <b>Build route</b>, start with a host or configured entry network, then add one host at a time. Use <b>Subnet or IP</b> to find a host by inventory address. Each intermediate host must appear on both connections.</span>
+        <span>To finish at a network, enter a CIDR such as 192.0.2.0/24 and select <b>Use whole subnet</b>. Check route counts distinct destination IPs with permitted traffic from the last host or entry network. The final hop covers all ports. An address with several matching findings counts once. The result stays in the planner and requires subnet check permissions. Use <b>Subnet check</b> to compare networks without specifying intermediate hosts.</span>
+        <span>Switch to <b>Services</b> to select a connection by port or software. Choose <b>Any port</b> or <b>Specific port</b> independently at each hop. Check route uses the full hourly snapshot regardless of map filters. Save a proposal in this browser to check it again later.</span>
+        <span>For a traffic check, leave <b>Open CVE on listener</b> at <b>No requirement</b>. Traffic alone can satisfy this check. The result separately flags open CVEs linked to observed services. Verify the installed fix and the advisory before concluding that remote control is possible. Missing traffic means the snapshot contains no matching observation.</span>
+        <span>Review route findings includes every highlighted connection, including alternative incoming branches. Build a route to isolate one branch. Selecting a port changes the inspector. Use Service only to limit review to that destination and port. The default review omits excluded findings. Include them for context. The same finding is listed once with all matching ports.</span>
+        <span>Network exposure describes a CVSS network vector with high confidentiality or integrity impact and no recorded privilege or user interaction requirement. A package finding alone cannot confirm remote access. Adjacent, local, conditional and unrated findings do not satisfy the route exposure check.</span>
+        <span>The Open CVE requirement counts at most once per connection, regardless of the number of CVEs or ports. Only measured host listeners with matching package, installed version, port and transport are eligible. A missing match can reflect incomplete inventory. A route may have permitted traffic without any evidence of remote access.</span>
+      </div>
+    </html>
+  </panel></row>
+  <row id="rk_route_review" depends="$route_scope$">
     <panel>
-      <title>Every path from an entry point, and what each jump needs</title>
+      <title>$review_title$</title>
+      <html><div id="rk-route-summary" aria-label="Review scope"></div></html>
       <viz type="riskability.riskability_grid">
-        <search>
-          <!-- Read from the paths collection the walk writes, worst first:
-               CVE-enabled all the way before any other, then longer before
-               shorter. Show narrows the list the way it narrows the graph.
-               The job caps the list at two thousand and the page at five
-               hundred; the note under the table says when either cut. -->
-          <query>| inputlookup riskability_routepaths_lookup
-| eval rk_entryf = $entry_filter|s$, rk_hostf = $host_filter|s$, rk_show = $show|s$
-| where rk_entryf == "*" OR entry == rk_entryf
-| where rk_hostf == "*" OR rk_hostf == "" OR isnotnull(mvfind(hosts, "^" . replace(rk_hostf, "\*", ".*") . "$$"))
-| where case(rk_show == "cve", full_cve == 1, rk_show == "cve,foothold,unrated", NOT match(flags, "P"), 1=1, true())
-| eval rk_show = rk_show
-| eventstats max(truncated) AS rk_trunc, count AS rk_matching
-| sort 0 - full_cve, - jumps, - cve_run, - sessions_min, path_text
-| head 500
-| eval Path = path_text, Jumps = jumps
-| eval "On CVEs alone" = case(full_cve == 1, "yes, every jump", cve_run == 0, "no, not even the first", 1=1, "the first " . cve_run . " of " . jumps)
-| eval "Where the CVE-only path stops" = stop_text, "Each jump" = each_jump
-| table Path, Jumps, "On CVEs alone", "Where the CVE-only path stops", "Each jump", rk_trunc, rk_matching</query>
-          <earliest>0</earliest>
-          <latest>now</latest>
-          <done>
-            <condition match="$result.rk_trunc$ == 1">
-              <set token="paths_truncated">1</set>
-            </condition>
-            <condition>
-              <unset token="paths_truncated"></unset>
-            </condition>
-          </done>
-        </search>
-        <option name="riskability.riskability_grid.wrap">yes</option>
-        <option name="riskability.riskability_grid.drilldown">disabled</option>
-        <option name="riskability.riskability_grid.hideColumns">rk_trunc,rk_matching</option>
-        <option name="riskability.riskability_grid.emptyText">No path matches this choice. With "CVE-enabled jumps" shown, only paths that stay CVE-enabled all the way are listed; widen Show to see where the others stop. If every choice is empty, no path starts at a declared entry point, or the walk has not run yet.</option>
-        <option name="height">360</option>
-      </viz>
-      <html depends="$paths_truncated$">
-        <div class="rk-status rk-warn" style="margin:6px 0 0;">
-          <b>This list was cut by the walk's cap, so it is the worst paths, not all of them.</b>
-          <span>The hourly walk keeps at most two thousand paths, follows at most eight
-          onward jumps from any host and stops one jump past the first that is not
-          CVE-enabled. Everything it dropped is still in the jump list below and
-          in the graph above; what it kept is ordered so the first rows are the
-          ones that matter.</span>
-        </div>
-      </html>
-      <html>
-        <div class="rk-status" style="margin:6px 0 0;">
-          <b>A path is CVE-enabled as far as its jumps stay red; the stop is the first jump that needs more.</b>
-          <span>Each jump is graded by the best open finding on any port the flow
-          reached on the next host, so a path's grade is as generous as the
-          weakest listener on the way. "Needs a zero-day or permissions" means the
-          firewall allowed the traffic and nothing open at the far end is usable
-          over the network: an attacker would need something the app does not
-          know about. A path that is CVE-enabled all the way is still a
-          possibility, not a demonstrated route.</span>
-        </div>
-      </html>
-    </panel>
-  </row>
-
-  <row depends="$fw_ready$ $sel_node$">
-    <panel>
-      <title>Findings at the clicked point: $sel_node$</title>
-      <viz type="riskability.riskability_grid">
-        <search>
-          <!-- What the click selected decides the scope. A host: every open
-               finding on it that sits behind an observed port. A jump, which
-               the chart reports as "host · ports 443, 8080" of kind port: the
-               software listening on those ports, and their findings. An entry
-               point selects nothing here, since findings live on hosts, and
-               the panel says so. -->
-          <query>| inputlookup riskability_findings_state_lookup where status="open"
-| eval rk_sel = $sel_node|s$, rk_kind = replace($sel_kind|s$, "^\d+:", "")
-| rex field=rk_sel "^(?&lt;rk_host_of_port&gt;.+?) · ports? (?&lt;rk_plist&gt;.+)$"
-| eval rk_port_rx = if(rk_kind == "port", "^(" . replace(replace(rk_plist, " ", ""), ",", "|") . ")$", null())
-| where case(rk_kind == "host", hostname == rk_sel,
-             rk_kind == "port", hostname == rk_host_of_port,
-             1=1, false())
-| lookup riskability_exposure_lookup hostname, package OUTPUT port AS rk_ports
-| where rk_kind != "port" OR isnotnull(mvfind(rk_ports, rk_port_rx))
-| join type=left hostname
-    [ | inputlookup riskability_netevidence_lookup
-      | where observed_grade IN ("confirmed observed", "historically observed")
-      | stats values(port) AS rk_observed_ports BY hostname ]
-| eval rk_port_one = if(rk_kind == "host", rk_ports, "n/a")
-| mvexpand rk_port_one
-| eval rk_behind_observed = if(rk_kind != "host", 1,
-      if(isnotnull(rk_observed_ports) AND isnotnull(mvfind(rk_observed_ports, "^" . rk_port_one . "$")), 1, 0))
-| where rk_behind_observed == 1
-| dedup finding_key
-| lookup riskability_aiverdicts_lookup cve_id OUTPUT priority_tier, priority_score, recommended_action, rationale
+        <search id="rk_route_findings">
+          <!-- The escaped JSON object maps each destination to its own ports
+               and hop numbers. Never match a union of unrelated host/port lists. -->
+          <query>| inputlookup riskability_findings_state_lookup where status="open" AND (hostname=$review_host_0|s$ OR hostname=$review_host_1|s$ OR hostname=$review_host_2|s$ OR hostname=$review_host_3|s$ OR hostname=$review_host_4|s$ OR hostname=$review_host_5|s$ OR hostname=$review_host_6|s$ OR hostname=$review_host_7|s$ OR hostname=$review_host_8|s$ OR hostname=$review_host_9|s$ OR hostname=$review_host_10|s$ OR hostname=$review_host_11|s$)
+| eval rk_selected=json_extract_exact($route_scope|s$,hostname)
+| where isnotnull(rk_selected)
+| `riskability_route_bindings`
+| eval rk_hop=json_extract_exact(rk_selected,rk_proto."|".rk_port)
+| where isnotnull(rk_hop)
+| fields - rk_selected rk_ports
+| eventstats values(rk_port) AS rk_service_ports values(rk_hop) AS rk_stages BY hostname finding_key
+| dedup hostname finding_key
+| `riskability_base_score`
+| `riskability_rank_priority`
 | `riskability_cvss_reach`
-| eval "Over the wire" = case(rk_rank == 3, "yes, no foothold needed", rk_rank == 2, "yes, but needs credentials or a click", rk_rank == 1, "no CVSS vector", rk_down == 1, "only to take it down, not to get in", rk_down == 2, "only a minor leak or change, not a way in", 1=1, "no, local only")
-| eval Tier = coalesce(priority_tier, "P" . case(severity=="critical", 1, severity=="high", 2, severity=="medium", 3, 1=1, 4))
-| eval Score = coalesce(priority_score, ""), KEV = if(isnotnull(kev_added) AND kev_added != "", "yes", "")
-| eval Fix = coalesce(fixed_version, "")
-| eval "Why" = coalesce(rationale, "not analysed by the pipeline yet; tier from severity")
-| sort 0 - rk_rank, Tier, - Score
-| eval Installed = coalesce(current_version, last_version)
-| rename hostname AS Host, package AS Software, cve_id AS CVE, severity AS Severity, recommended_action AS Action
-| table Tier, Score, CVE, "Over the wire", Severity, KEV, Host, Software, Installed, Fix, Action, "Why"</query>
-          <earliest>0</earliest>
-          <latest>now</latest>
+| where $review_context|s$=="all" OR rk_rank==3
+| eval Evidence=case(rk_nonremote==1,"Local or adjacent · excluded",rk_rank==3,"Network exposure only",rk_rank==2,"Conditional · excluded",rk_rank==1,"Unrated · excluded",true(),"Limited impact · excluded"),
+       Tier=coalesce(priority_tier,"Unscored"), Score=coalesce(priority_score,""), KEV=if(isnotnull(kev_added) AND kev_added!="","yes",""),
+       Fix=coalesce(fixed_version,""), Installed=coalesce(current_version,last_version), Accepted=if(accepted=="1","yes",""), Traffic=permitted_traffic
+| eval Hop=mvjoin(mvsort(mvdedup(split(mvjoin(rk_stages,","),","))),", "), Ports=mvjoin(rk_service_ports,", ")
+| sort 0 - Score hostname package cve_id finding_key
+| eventstats count AS rk_count
+| streamstats count AS rk_row
+| eval rk_page=max(1,min(ceil(rk_count/5000),coalesce(floor(tonumber($review_page|s$)),1)))
+| where rk_row&gt;(rk_page-1)*5000 AND rk_row&lt;=rk_page*5000
+| rename hostname AS Host package AS Software cve_id AS CVE severity AS Severity confidence AS Confidence
+| table Hop Host Ports Evidence Tier Score CVE Severity KEV Software Installed Fix Accepted Confidence Traffic rk_count rk_page</query>
+          <earliest>0</earliest><latest>now</latest>
+          <done>
+            <condition match="$job.resultCount$ &gt; 0"><set token="review_total">$result.rk_count$</set></condition>
+            <condition><set token="review_total">0</set></condition>
+          </done>
         </search>
         <option name="riskability.riskability_grid.wrap">yes</option>
-        <option name="riskability.riskability_grid.fitContent">Tier,Score,Severity,KEV,Host,Fix,Action</option>
-        <option name="riskability.riskability_grid.nowrap">Over the wire</option>
-        <option name="riskability.riskability_grid.emptyText">No open finding sits behind this point. For a host that means nothing open is behind a port traffic was observed to reach; for a port, nothing open on the software listening there.</option>
-        <option name="height">420</option>
-        <!-- A CVE cell opens the encyclopaedia entry; any other cell does
-             nothing rather than the default, which abandons the page for a
-             raw search. The grid reports the clicked column's title as
-             click.name and the row's CVE as row.CVE. -->
+        <option name="riskability.riskability_grid.fitContent">Hop,Ports,Tier,Score,Severity,KEV,Fix,Accepted</option>
+        <option name="riskability.riskability_grid.hideColumns">rk_count,rk_page</option>
+        <option name="riskability.riskability_grid.detailColumns">Confidence,Traffic</option>
+        <option name="riskability.riskability_grid.emptyText">No matching findings in this view. Include excluded findings for context and check listener coverage.</option>
+        <option name="height">450</option>
         <drilldown>
           <condition match="$click.name$ == &quot;CVE&quot;">
             <link target="_blank">/app/riskability/riskability_cve?form.cve_tok=$row.CVE|u$</link>
           </condition>
-          <!-- The catch-all needs an action: Splunk's own dashboard code walks
-               every condition's actions and throws on an empty one, which was
-               an uncaught TypeError in the console on every load. -->
-          <condition>
-            <unset token="rk_click_noop"></unset>
-          </condition>
+          <condition><unset token="rk_click_noop"></unset></condition>
         </drilldown>
       </viz>
-      <html>
-        <div class="rk-status" style="margin:6px 0 0;">
-          <b>Every row is an open finding the app already holds; nothing here is computed from the firewall.</b>
-          <span>The route says traffic was permitted to this point. These are the
-          findings that were open on the software listening there, with the
-          pipeline's tier where it has analysed them and a tier from severity
-          where it has not. <i>Over the wire</i> reads the CVSS vector: the
-          attack vector, whether privileges are needed, whether a user has
-          to act, and whether it gains the attacker enough to get in: a high
-          impact on confidentiality or integrity. A flaw that can only crash the
-          listener reads "only to take it down", and one with a low impact only
-          reads "only a minor leak or change"; neither opens a jump.
-          A row that says "no foothold needed" is the one that makes a
-          jump CVE-enabled; the rest sit behind the jump without opening it. A
-          click on a jump lists the findings on the software listening on the
-          ports that jump landed on; a host click lists only the findings behind
-          ports traffic was observed to reach, not everything open on the
-          machine. Clicking an entry point narrows the graph to it instead,
-          since an entry point has no findings of its own.</span>
-        </div>
-      </html>
     </panel>
   </row>
 
-  <row depends="$fw_ready$">
-    <panel>
-      <title>The jumps, listed</title>
-      <viz type="riskability.riskability_grid">
-        <search>
-          <query>| inputlookup riskability_routeedges_lookup
-| eval rk_entryf = $entry_filter|s$, rk_hostf = $host_filter|s$
-| where rk_entryf == "*" OR isnotnull(mvfind(entries, "^" . replace(rk_entryf, "\.", "\\.") . "$$"))
-| where rk_hostf == "*" OR rk_hostf == "" OR match(src, "^" . replace(rk_hostf, "\*", ".*") . "$$") OR match(dst, "^" . replace(rk_hostf, "\*", ".*") . "$$")
-| sort 0 hop, - rk_rank, - sessions
-| head 1000
-| eval rk_p = split(ports, ",")
-| mvexpand rk_p
-| lookup riskability_routelisteners_lookup hostname AS dst, port AS rk_p OUTPUT packages AS rk_sw, rk_open AS rk_popen, rk_hop_class AS rk_pclass, rk_wire_text AS rk_pwire, rk_foot_text AS rk_pfoot, rk_n_down AS rk_pdown
-| eval Kind = if(kind == "entry", "entry point to host", "host to host, hop " . hop)
-| eval Listening = coalesce(mvjoin(rk_sw, ", "), "nothing the inventory knows of")
-| eval Open = coalesce(rk_popen, 0)
-| eval "This port needs" = case(rk_pclass == "cve", "a CVE alone: " . rk_pwire, rk_pclass == "foothold", "a foothold first: " . rk_pfoot, rk_pclass == "unrated", "cannot say, no CVSS vector", 1=1, "a zero-day or permissions" . if(tonumber(rk_pdown) &gt; 0, "; what is open here can only crash it or leak or change a little", ""))
-| eval "Jump needs" = case(rk_class == "cve", "a CVE alone", rk_class == "foothold", "a foothold first", rk_class == "unrated", "cannot say", 1=1, "a zero-day or permissions")
-| eval "Last seen" = if(isnotnull(edge_last_seen) AND edge_last_seen &gt; 0, strftime(tonumber(edge_last_seen), "%Y-%m-%d %H:%M"), "")
-| eval "On CVEs alone" = if(mvcount(dst_reach) &gt; 0, "yes", "no")
-| rename src AS From, dst AS To, rk_p AS Port, sessions AS "Sessions, all ports"
-| table Kind, From, To, Port, Listening, Open, "This port needs", "Jump needs", "On CVEs alone", "Sessions, all ports", "Last seen"</query>
-          <earliest>-30d</earliest>
-          <latest>now</latest>
-        </search>
-        <option name="riskability.riskability_grid.wrap">yes</option>
-        <option name="riskability.riskability_grid.drilldown">disabled</option>
-        <option name="riskability.riskability_grid.fitContent">Kind,Port,Open,Jump needs,On CVEs alone,Last seen</option>
-        <option name="riskability.riskability_grid.emptyText">No jump has been observed from a declared entry point, and no permitted host-to-host flow resolved to two inventory hosts. The list is the walk's, at most a thousand jumps, worst first, one row per port each was seen on.</option>
-        <option name="height">360</option>
-      </viz>
-    </panel>
-  </row>
+  <row depends="$fw_ready$"><panel>
+    <title>Connections in the dashboard snapshot · one row per port</title>
+    <viz type="riskability.riskability_grid">
+      <search base="rk_route_map">
+        <query>| eval Type=if(src_kind=="entry","Entry","Host to host"), Transport=upper(port_protocol), Listener=coalesce(software,"Unknown"),
+       Evidence=case(port_class=="cve","Network exposure",port_class=="foothold","Conditional",port_class=="unrated","Unrated",port_class=="unmapped","No listener match",true(),"Other"),
+       "Last seen"=seen, "Open CVEs"=exposure_count, "Network exposure"=network_count
+| rename hop AS Hop src AS From dst AS To rk_p AS Port port_sessions AS Sessions
+| table Hop Type From To Transport Port Listener Sessions "Last seen" Evidence "Open CVEs" "Network exposure"</query>
+      </search>
+      <option name="riskability.riskability_grid.wrap">yes</option>
+      <option name="riskability.riskability_grid.fitContent">Hop,Type,Transport,Port,Sessions,Open CVEs</option>
+      <option name="riskability.riskability_grid.emptyText">No connection matches these filters.</option>
+      <option name="height">350</option>
+      <drilldown><set token="pick_src">$row.From$</set><set token="pick_dst">$row.To$</set><set token="pick_port">$row.Port$</set></drilldown>
+    </viz>
+    <html><div class="rk-status rk-help-note">Select a row to inspect that connection and review all highlighted hops. Counts cover each source, destination and port over the configured firewall window. Networks can overlap. Do not sum rows to count unique sessions. CVEs are counted per package and include accepted risk. Acceptance does not remove a service from the network.</div></html>
+  </panel></row>
+
+  <row depends="$fw_ready$"><panel>
+    <title>Route summaries · independent of the map’s host limit</title>
+    <viz type="riskability.riskability_grid">
+      <search>
+        <query>| inputlookup riskability_routepaths_lookup
+| eval rk_entryf=$entry_filter|s$, rk_hostf=lower(trim($host_filter|s$)), rk_show=$show|s$
+| where rk_entryf=="*" OR entry==rk_entryf
+| eval rk_pattern=replace(replace(replace(rk_hostf,"%","\\%"),"_","\\_"),"\*","%")
+| where rk_hostf=="*" OR rk_hostf=="" OR isnotnull(mvmap(hosts,if(like(lower(hosts),rk_pattern),1,null())))
+| where case(rk_show=="cve",full_cve==1,rk_show=="cve,foothold,unrated",NOT match(flags,"P"),true(),true())
+| eventstats max(truncated) AS rk_trunc count AS rk_matching
+| sort 0 - full_cve, - jumps, - cve_run, - sessions_min, path_text
+| head 500
+| rex field=flags max_match=0 "(?&lt;rk_flag&gt;[CFUP])"
+| eval Route=path_text, Hops=jumps, "Network exposure"=cve_run." consecutive from entry", "Connection evidence"=mvjoin(mvmap(rk_flag,case(rk_flag=="C","Network exposure",rk_flag=="F","Conditional",rk_flag=="U","Unrated",true(),"Other"))," → ")
+| table Route Hops "Network exposure" "Connection evidence" rk_trunc rk_matching</query>
+        <earliest>0</earliest><latest>now</latest>
+        <done>
+          <condition match="$result.rk_trunc$ == 1 OR $result.rk_matching$ &gt; 500"><set token="paths_truncated">1</set></condition>
+          <condition><unset token="paths_truncated"></unset></condition>
+        </done>
+      </search>
+      <option name="riskability.riskability_grid.wrap">yes</option>
+
+      <option name="riskability.riskability_grid.hideColumns">rk_trunc,rk_matching</option>
+      <option name="riskability.riskability_grid.emptyText">No saved route matches these filters. Individual connections may still appear on the map.</option>
+      <option name="height">320</option>
+      <drilldown><set token="pick_route">$row.Route$</set></drilldown>
+    </viz>
+    <html><div class="rk-status rk-help-note">Select a summary to load the exact sequence in the map. If any link falls outside the current map, widen the filters first. A row is a potential exposure for review. The logs do not establish that one session continued through these hosts.</div></html>
+    <html depends="$paths_truncated$"><div class="rk-status rk-warn">Showing a partial list. The hourly walk limits branches and retains up to 2,000 summaries. This table displays up to 500 matches. Use the connection list for individual observations. A missing summary cannot establish that two systems are isolated. Narrowing a filter does not recover routes omitted during the hourly walk.</div></html>
+  </panel></row>
 </form>

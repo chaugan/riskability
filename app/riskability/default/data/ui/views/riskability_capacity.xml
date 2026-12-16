@@ -1,0 +1,43 @@
+<dashboard version="1.1" theme="dark" script="riskability_help.js,riskability_capacity.js" stylesheet="application.css,riskability_capacity.css">
+  <label>Firewall capacity</label>
+  <description>Track permitted traffic from collection to publication and check how much of the data model is accelerated.</description>
+  <search id="rk_capacity">
+    <query>| inputlookup strict=true riskability_trafficcontrol_lookup where kind="status"
+| eval elapsed=round(finished-started,3), asof=now()
+| sort 0 - started
+| table started finished job state elapsed asof encoded source collection_mode lookback_days begin end hours missing records sessions latest blocks skipped message model_events summarized_events coverage config</query>
+    <earliest>0</earliest><latest>now</latest>
+    <refresh>120s</refresh><refreshType>delay</refreshType>
+  </search>
+  <row><panel><html>
+    <div id="rk-capacity">
+      <div class="rc-tools">
+        <span id="rc-state" role="status">Reading collection history…</span>
+        <span id="rc-source"></span>
+        <a href="riskability_firewall">Firewall data source ↗</a>
+        <button id="rc-reload" type="button">Refresh</button>
+      </div>
+      <div id="rc-error" role="alert" hidden="hidden"></div>
+      <div id="rc-summary"></div>
+      <div id="rc-history" hidden="hidden">
+        <div class="rc-tools">
+          <h3>Collection history</h3>
+          <div class="rc-range" role="group" aria-label="Collection history period">
+            <button type="button" data-hours="1" aria-pressed="false">1 hour</button>
+            <button type="button" data-hours="24" aria-pressed="true">24 hours</button>
+            <button type="button" data-hours="168" aria-pressed="false">7 days</button>
+          </div>
+        </div>
+        <div id="rc-charts" class="rc-duo"></div>
+        <div class="rc-tools">
+          <h3>Job details</h3>
+          <label>Stage <select id="rc-stage" aria-label="Filter by stage"><option value="">All stages</option></select></label>
+          <label><input id="rc-problems" type="checkbox"/> Issues only</label>
+        </div>
+        <div id="rc-table"></div>
+        <div class="rc-pager"><span id="rc-count" aria-live="polite"></span><button type="button" id="rc-prev">Previous</button><button type="button" id="rc-next">Next</button></div>
+      </div>
+      <noscript>Enable JavaScript to display the capacity report.</noscript>
+    </div>
+  </html></panel></row>
+</dashboard>

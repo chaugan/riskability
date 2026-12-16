@@ -14,7 +14,7 @@
 | stats max(match_run) AS match_run, sum(findings_produced) AS findings_produced BY hostname
 | where findings_produced &gt; 0
 | lookup riskability_matchstate_lookup hostname OUTPUT folded_run
-| eval acknowledged = if(isnotnull(folded_run) AND abs(tonumber(folded_run) - match_run) &lt; 300, 1, 0)
+| eval acknowledged = if(isnotnull(folded_run) AND tonumber(folded_run)==match_run, 1, 0)
 | where acknowledged == 0
 | stats count AS stale</query>
     <earliest>0</earliest>
@@ -48,6 +48,7 @@
          panel renders the token's own name at a customer on the day they
          install. -->
     <query>| inputlookup riskability_openstate_host_lookup
+| inputlookup append=true riskability_jobstate_lookup where _key="openstate"
 | stats count AS rk_rows, max(rolled_at) AS rolled
 | eval rolled_label = if(isnull(rolled), "never",
       strftime(rolled, "%Y-%m-%d %H:%M")),
@@ -72,35 +73,40 @@
   <row>
     <panel>
       <title>Vulnerability feed</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| inputlookup riskability_feedstate_lookup
 | where isnotnull(imported_at)
 | eval age_days = round((now() - imported_at)/86400, 1)
 | fields age_days</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="underLabel">days since feed was imported</option>
-        <option name="rangeColors">["0x53a051","0xf8be34","0xdc4e41"]</option>
-        <option name="rangeValues">[7,30]</option>
-        <option name="useColors">1</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">feed</option>
+        <option name="riskability.riskability_chart.metricName">Vulnerability feed</option>
+        <option name="riskability.riskability_chart.valueLabel">days since feed was imported</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
     <panel>
       <title>Hosts reporting</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_hosts_seen`
 | where host_last_scan >= relative_time(now(), "-7d")
 | stats dc(hostname) AS hosts</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="underLabel">in the last 7 days</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Hosts reporting</option>
+        <option name="riskability.riskability_chart.valueLabel">in the last 7 days</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
     <panel>
       <title>Components tracked</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <!-- From the hourly ecosystem snapshot. The Start page has always
                read this from a lookup; this panel was still scanning the raw
@@ -109,9 +115,13 @@
 | where hostname="__fleet__"
 | stats sum(instances) AS components</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="underLabel">latest state, all hosts</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Components tracked</option>
+        <option name="riskability.riskability_chart.valueLabel">latest state, all hosts</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
   </row>
 
@@ -137,7 +147,7 @@
 | stats max(match_run) AS match_run, sum(findings_produced) AS findings_produced BY hostname
 | where findings_produced &gt; 0
 | lookup riskability_matchstate_lookup hostname OUTPUT folded_run
-| eval acknowledged = if(isnotnull(folded_run) AND abs(tonumber(folded_run) - match_run) &lt; 300, 1, 0)
+| eval acknowledged = if(isnotnull(folded_run) AND tonumber(folded_run)==match_run, 1, 0)
 | where acknowledged == 0
 | eval matched = strftime(match_run, "%Y-%m-%d %H:%M:%S")
 | eval folded = if(isnull(folded_run) OR folded_run="", "never",
@@ -159,36 +169,61 @@
   <row>
     <panel>
       <title>Open findings</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| inputlookup riskability_openstate_host_lookup | stats sum(findings) AS n</query>
         </search>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Open findings</option>
+        <option name="riskability.riskability_chart.valueLabel">excluding accepted risks</option>
+        <option name="riskability.riskability_chart.drilldown">enabled</option>
+        <option name="height">92</option>
         <!-- No token in here. A single value's underLabel is rendered once,
              before a done handler has set anything, and Splunk drops the whole
              option rather than showing an unresolved token - so putting the
              rollup timestamp here silently deleted the label instead. It goes
              in the callout below, which is ordinary HTML and substitutes. -->
-        <option name="underLabel">excluding accepted risks</option>
-        <option name="rangeColors">["0x708794","0xf8be34","0xdc4e41"]</option>
-        <option name="rangeValues">[1,100]</option>
-        <option name="useColors">1</option>
-        <option name="drilldown">none</option>
-      </single>
+
+        <!-- Neutral colour, consistent with Start here: raw finding volume is
+             not a severity verdict; KEV and data-quality warnings carry red/amber. -->
+
+
+        <drilldown>
+          <link target="_self">/app/riskability/riskability_findings?form.accepted_tok=hide&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.path_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=all&amp;form.found_days=0</link>
+        </drilldown>
+      </viz>
+      <html>
+        <div class="rk-tile-action-row">
+          <a class="rk-tile-action" href="riskability_findings?form.accepted_tok=hide&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.path_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=all&amp;form.found_days=0">View open findings &#8594;</a>
+        </div>
+      </html>
     </panel>
     <panel>
       <title>Accepted risks</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| inputlookup riskability_openstate_host_lookup | stats sum(accepted) AS n</query>
         </search>
-        <option name="underLabel">excluded from every number above</option>
-        <option name="drilldown">none</option>
-        <option name="useColors">0</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Accepted risks</option>
+        <option name="riskability.riskability_chart.valueLabel">excluded from every number above</option>
+        <option name="riskability.riskability_chart.drilldown">enabled</option>
+        <option name="height">92</option>
+        <drilldown>
+          <link target="_self">/app/riskability/riskability_exceptions</link>
+        </drilldown>
+      </viz>
+      <html>
+        <div class="rk-tile-action-row">
+          <a class="rk-tile-action" href="riskability_exceptions">Review risk exceptions &#8594;</a>
+        </div>
+      </html>
     </panel>
     <panel>
       <title>Accepted and known-exploited</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_accepted_findings` | where isnotnull(kev_added) AND kev_added!="" | stats dc(cve_id) AS n</query>
             <done>
@@ -200,12 +235,16 @@
               </condition>
             </done>
         </search>
-        <option name="underLabel">on the CISA KEV list, and excepted</option>
-        <option name="rangeColors">["0x53a051","0xdc4e41"]</option>
-        <option name="rangeValues">[0]</option>
-        <option name="useColors">1</option>
-        <option name="drilldown">none</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">issues</option>
+        <option name="riskability.riskability_chart.metricName">Accepted and known-exploited</option>
+        <option name="riskability.riskability_chart.valueLabel">on the CISA KEV list, and excepted</option>
+        <option name="riskability.riskability_chart.drilldown">enabled</option>
+        <option name="height">92</option>
+        <drilldown>
+          <link target="_self">/app/riskability/riskability_exceptions</link>
+        </drilldown>
+      </viz>
         <!-- Gated to count over zero: at zero this must say nothing, or it is a
              standing false alarm. rk-bad so it survives the panel notes toggle,
              because an actively exploited vulnerability left in place on purpose
@@ -243,7 +282,7 @@
     </panel>
     <panel>
       <html>
-        <div class="rk-status rk-warn" style="margin:0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:0">
           <b>Accepted risks are excluded from every other number on this page.</b>
           <span>
             Every count above comes from an hourly rollup, last written $rollup_at$;
@@ -284,11 +323,11 @@
         <option name="riskability.riskability_chart.emptyText">No open findings. With no feed imported the app cannot assess anything yet, which is not a clean fleet - check the Feed administration page.</option>
         <option name="height">420</option>
         <drilldown>
-          <link target="_blank">/app/riskability/riskability_findings?form.package_tok=$row.package$&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=scope%3D*</link>
+          <link target="_blank">/app/riskability/riskability_findings?form.package_tok=$row.package|u$&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.path_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=all&amp;form.accepted_tok=hide</link>
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Click a tile to see the findings behind that package.</b> Area is distinct CVEs, not severity.
           <span>
             A large tile carries many open CVEs, so patching it goes furthest - not
@@ -313,15 +352,16 @@
 | fields confidence, sev, findings</query>
         </search>
         <option name="riskability.riskability_chart.chartType">stackedbar</option>
+        <option name="riskability.riskability_chart.colorScale">confidence</option>
         <option name="riskability.riskability_chart.valueLabel">findings</option>
         <option name="riskability.riskability_chart.emptyText">Nothing matched. Without an imported feed the matcher has nothing to compare against.</option>
         <option name="height">300</option>
         <drilldown>
-          <link target="_blank">/app/riskability/riskability_findings?form.confidence_tok=$row.confidence$&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=scope%3D*</link>
+          <link target="_blank">/app/riskability/riskability_findings?form.confidence_tok=$row.confidence|u$&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.path_tok=*&amp;form.cve_tok=*&amp;form.scope_tok=all&amp;form.accepted_tok=hide</link>
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Confidence is ranked, not categorical.</b>
           <span>
             High: package identity and version both read from a package record. Low: the
@@ -346,7 +386,7 @@
          kev AS "Known exploited", top_epss AS "Top EPSS %", accepted AS Accepted</query>
         </search>
         <drilldown>
-          <link target="_blank">/app/riskability/riskability_hosts?form.hostname=$row.Host$</link>
+          <link target="_blank">/app/riskability/riskability_hosts?form.hostname=$row.Host|u$</link>
         </drilldown>
         <option name="drilldown">all</option>
         <option name="riskability.riskability_grid.emptyText">No host has an open finding. With no inventory arriving, that is silence, not a clean fleet.</option>
@@ -379,16 +419,20 @@
           <query>| inputlookup riskability_openstate_cve_lookup
 | where isnotnull(kev_added) AND kev_added!=""
 | eval epss_pct = if(isnotnull(top_epss), round(top_epss * 100, 1), null())
+| eval rk_actions = cve_id
 | sort 50000 - hosts
-| table cve_id, title, hosts, packages, kev_added, kev_due, epss_pct
+| table cve_id, title, hosts, packages, kev_added, kev_due, epss_pct, rk_actions
 | rename cve_id AS "CVE", title AS "What it is", hosts AS "Hosts",
          packages AS "Packages", kev_added AS "Added to KEV",
-         kev_due AS "Remediate by", epss_pct AS "EPSS %"</query>
+         kev_due AS "Remediate by", epss_pct AS "EPSS %",
+         rk_actions AS "Actions"</query>
         </search>
+        <option name="riskability.riskability_grid.cveActionLinks">yes</option>
+        <option name="riskability.riskability_grid.fitContent">CVE,Hosts,Packages,Added to KEV,Remediate by,EPSS %,Actions</option>
         <option name="riskability.riskability_grid.emptyText">No known-exploited CVEs matched. This panel reflects the KEV catalogue in the imported bundle: if KEV was unreachable at build time, it is blank for that reason.</option>
         <option name="drilldown">all</option>
         <drilldown>
-          <link target="_blank">/app/riskability/riskability_findings?form.cve_tok=$row.cve_id$&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.scope_tok=scope%3D*</link>
+          <link target="_blank">/app/riskability/riskability_findings?form.cve_tok=$row.CVE|u$&amp;form.confidence_tok=*&amp;form.host_tok=*&amp;form.package_tok=*&amp;form.path_tok=*&amp;form.scope_tok=all&amp;form.accepted_tok=hide</link>
         </drilldown>
       </viz>
     </panel>

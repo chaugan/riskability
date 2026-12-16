@@ -3,27 +3,18 @@ Riskability Indexes (TA-riskability-indexes)
 
 What it does
 ------------
-Defines the four indexes the Riskability app reads and writes, and the
-index-time parsing for the swinv sourcetype. It contains nothing else: no
-inputs, no scripts, no searches, no network access.
-
-Both halves have to be on the indexers. The indexes let data land; the parsing
-is what makes it readable. Before 0.1.15 this add-on carried only the indexes,
-which made the obvious deployment quietly wrong.
-
-Deploy this to INDEXERS ONLY (or to a single instance). Do not deploy it to
-universal forwarders. A forwarder that carries index definitions it cannot
-serve produces confusing errors and no benefit.
+Deploy this package to distributed indexers. It defines the five core
+indexes and the incremental firewall summary index. Add TA-riskability-ai
+on the indexing tier when using AI analysis. The single-instance search
+app already includes all nine definitions.
 
 Parsing
 -------
   [riskability:swinv]   one NDJSON component per line, timestamped from the
                         scanned_at field, no line merging, no truncation
 
-Without it Splunk merges the lines into blobs of a few hundred, each blob stops
-being valid JSON, and the default 10,000 byte truncation discards most of what
-is left. The symptom is not an error: a host reporting 3,993 components appears
-in the app as 15, and every layer stays silent.
+Keep props.conf and transforms.conf together for inputs parsed here.
+TA-riskability handles local parsing for native forwarder inputs.
 
 Indexes created
 ---------------
@@ -32,7 +23,13 @@ Indexes created
   riskability_findings_archive findings retired out of the live state collection
   riskability_audit            who accepted which risk, when, and what they said
 
-All four use the default $SPLUNK_DB location and Splunk's default retention.
+  riskability_meta             scan and host evidence
+  riskability_firewall_summary hourly firewall aggregates for incremental mode
+
+All six use $SPLUNK_DB, explicit retention and repFactor = auto. Validate
+the cluster manager bundle and check available capacity against the site's
+replication and search factors. The summary index retains 100 days by time.
+Size limits may roll data earlier.
 Adjust retention to your own policy before you rely on it: the archive and audit
 indexes are the ones that answer "what did we know, and when", so a short
 retention there quietly removes your evidence.
@@ -44,7 +41,7 @@ Splunk Enterprise 9.0 or later. Platform independent.
 System requirements
 -------------------
 Indexer, indexer cluster peer, or single instance. On an indexer cluster,
-deploy through the cluster master's configuration bundle rather than installing
+deploy through the cluster manager's configuration bundle rather than installing
 directly on peers.
 
 Installation
@@ -58,14 +55,11 @@ directory and apply the bundle instead.
 
 Configuration
 -------------
-None required. To change index names or retention, create
-local/indexes.conf and override only the attributes you want changed. Splunk
-merges configuration per attribute, so naming one attribute in local/ leaves
-the rest of the stanza intact.
-
-If you rename an index here, rename it in the search-head app's setup page and
-in the add-on's inputs as well. Those three have to agree or data lands in one
-place and is searched for in another.
+Use local/indexes.conf for site retention settings. If index names change,
+update search macros, role access, forwarder inputs and routing transforms
+where applicable. Feed administration handles inventory, findings, archive
+and audit names. Check riskability_index_meta and the riskability_route_meta
+transform separately. Configure the summary index in Firewall data source.
 
 Troubleshooting
 ---------------

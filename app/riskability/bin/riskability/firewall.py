@@ -1,39 +1,33 @@
-"""Firewall data source settings, and the macros generated from them.
+"""Validate data source settings and generate the six firewall macros.
 
-The network evidence pipeline reads two macros a site has to point at its own
-data: riskability_fw_edges, the permitted flows reduced to unique edges, and
-riskability_fw_entry_points, where an attacker plausibly starts. Three more
-hold freshness numbers. All five ship resolving to nothing, and until now a
-site wired them by editing macros.conf, which is a build step on a single
-search head and a deployment on a cluster.
-
-This module is the whole of the logic that turns a small set of settings a
-person can type into the SPL those macros need. It is deliberately free of
-Splunk imports so it can be tested on any machine: validate() refuses what
-cannot work, and macros() returns the five definitions. The REST handler is
-the only thing that touches splunkd, and it writes the settings to
-riskability_firewall.conf and the generated definitions to macros.conf through
-the conf API, which a search head cluster replicates.
-
-Why generated SPL rather than a free SPL box. A site's firewall index is a
-handful of fields under names that vary by vendor; the reduction from raw log
-lines to unique permitted edges is the same for all of them. Asking for the
-index, the sourcetype and the five field names gives the app enough to write
-a correct reduction, and takes away the ability to paste a search that
-returns three columns named wrongly and produces a page full of "unknown"
-that reads as a fact about the network. A site that genuinely needs its own
-SPL can still edit the macro; the settings record shows when that has
-happened, because the macro no longer matches what the settings generate.
+Scheduled collection reads the same settings through splunkd. Source,
+entry networks, lookback and freshness must match on every search head.
+Configuration changes belong in Administration > Firewall data source.
 """
 
 from __future__ import annotations
 
+import fnmatch
 import ipaddress
 import re
 
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
+
+COLLECTION_MODES = ("snapshot", "incremental")
+LOOKBACK_DAYS = ("1", "3", "7", "14", "30", "60", "90")
+REPAIR_HOURS_MIN = 1
+REPAIR_HOURS_MAX = 48
+
+# Safe bounds for interactive validation searches (Test source / Preview) so
+# large enterprise firewall indexes never trigger multi-day or 90-day scans
+# inside a synchronous web request.
+TEST_WINDOW_HOURS = 24
+PREVIEW_WINDOW_HOURS = 24
+PREVIEW_MAX_LIMIT = 100
+VALIDATION_MAX_ROWS = 50000
+VALIDATION_MAX_TIME = 30
 
 FIELDS = {
     # "index" reads raw events and reduces them; "datamodel" runs tstats over an
@@ -64,6 +58,17 @@ FIELDS = {
     "dm_proto_field": {"default": "All_Traffic.transport", "kind": "dmfield", "max": 96},
     "dm_action_field": {"default": "All_Traffic.action", "kind": "dmfield", "max": 96},
     "dm_where":     {"default": "",      "kind": "filter", "max": 500},
+    # Collection scale settings read directly from riskability_firewall.conf by
+    # the scheduled edge collector. "snapshot" preserves existing single-pass
+    # installations; "incremental" collects hourly partitions into a dedicated
+    # summary index and re-evaluates repair_hours on each run for late events.
+    "collection_mode": {"default": "snapshot", "kind": "enum", "max": 16,
+                        "values": COLLECTION_MODES},
+    "lookback_days":   {"default": "30", "kind": "enum", "max": 4,
+                        "values": LOOKBACK_DAYS},
+    "summary_index":   {"default": "riskability_firewall_summary",
+                        "kind": "summary_index", "max": 80},
+    "repair_hours":    {"default": "2", "kind": "hours", "max": 5},
     "entry_points": {"default": "",      "kind": "entries", "max": 8000},
     "fresh_days":   {"default": "7",     "kind": "days",   "max": 5},
     "stale_days":   {"default": "2",     "kind": "days",   "max": 5},
@@ -73,6 +78,9 @@ FIELDS = {
 PRESSURES = ("constant", "occasional")
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_\-*]{1,128}$")
+# Strictly literal lowercase Splunk index name: a-z, 0-9, _ or -, starting with
+# a lowercase letter or digit (never _ or -, no wildcards, no uppercase).
+_SUMMARY_INDEX_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
 _FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:\-{}]{0,63}$")
 # A data model field: Object.field, dotted, nothing that could close a quote
 # or open a subsearch.
@@ -107,20 +115,39 @@ def validate(raw: dict) -> dict:
             raise SettingsError("%s must be a data model field such as All_Traffic.src" % key)
         if kind == "name" and value and not _NAME_RE.match(value):
             raise SettingsError("%s must be an index name (letters, digits, _ - *)" % key)
+        if kind == "summary_index":
+            if not value or not _SUMMARY_INDEX_RE.match(value) or "kvstore" in value:
+                raise SettingsError(
+                    "%s must be a literal lowercase Splunk index name "
+                    "(lowercase letters, digits, _ or -, starting with a letter or digit, no wildcards)"
+                    % key)
         if kind == "field" and value and not _FIELD_RE.match(value):
             raise SettingsError("%s must be a field name" % key)
         if kind == "filter" and _FILTER_FORBIDDEN.search(value):
-            raise SettingsError("extra_filter may not contain |, backticks or brackets: "
-                                "it is a filter, not a search")
+            raise SettingsError("%s may not contain |, backticks or brackets: "
+                                "it is a filter, not a search" % key)
         if kind == "days":
-            if not value.isdigit() or not 1 <= int(value) <= 3650:
+            if not (value.isascii() and value.isdigit()) or not 1 <= int(value) <= 3650:
                 raise SettingsError("%s must be a whole number of days from 1 to 3650" % key)
+            value = str(int(value))
+        if kind == "hours":
+            if not (value.isascii() and value.isdigit()) or not REPAIR_HOURS_MIN <= int(value) <= REPAIR_HOURS_MAX:
+                raise SettingsError(
+                    "%s must be a whole number of hours from %d to %d"
+                    % (key, REPAIR_HOURS_MIN, REPAIR_HOURS_MAX))
+            value = str(int(value))
         if kind == "text" and ('"' in value or "\n" in value):
             raise SettingsError("%s may not contain quotes or line breaks" % key)
         clean[key] = value
     if int(clean["stale_days"]) > int(clean["fresh_days"]):
         raise SettingsError("stale_days cannot exceed fresh_days: an edge is fresh "
                             "before it is stale")
+    if (clean["collection_mode"] == "incremental"
+            and clean["mode"] == "index"
+            and clean["index"]
+            and fnmatch.fnmatchcase(clean["summary_index"], clean["index"].lower())):
+        raise SettingsError(
+            "summary_index must be a dedicated index separate from the source index")
     # Stored in the shape a person typed it, normalised: one entry per line,
     # "cidr | name | pressure" with spaces, the CIDR canonical, the pressure
     # filled in, and a name left blank when none was given rather than the
@@ -198,6 +225,10 @@ def edges_definition(s: dict) -> str:
                 'sessions = 0, edge_first_seen = 0, edge_last_seen = 0 | where 1=0')
     if s.get("mode") == "datamodel":
         return _dm_edges(s)
+    return _index_edges(s)
+
+
+def _index_edges(s: dict, max_rows: int = 0) -> str:
     terms = ["index=%s" % s["index"]]
     if s.get("sourcetype"):
         terms.append("sourcetype=%s" % _q(s["sourcetype"]))
@@ -205,8 +236,10 @@ def edges_definition(s: dict) -> str:
         terms.append("%s=%s" % (s["action_field"], _q(s["action_allowed"])))
     if s.get("extra_filter"):
         terms.append("(%s)" % s["extra_filter"])
+    head = (" | head %d" % int(max_rows)) if max_rows > 0 else ""
     return (
         "search " + " ".join(terms)
+        + head
         + " | eval src_ip = lower('%s'), dest_ip = lower('%s'), port = tonumber('%s'), "
           "protocol = lower(coalesce('%s', \"tcp\"))"
           % (s["src_field"], s["dest_field"], s["port_field"], s["proto_field"])
@@ -217,7 +250,7 @@ def edges_definition(s: dict) -> str:
     )
 
 
-def _dm_edges(s: dict) -> str:
+def _dm_edges(s: dict, max_rows: int = 0) -> str:
     """tstats over an accelerated model, to the same field contract.
 
     summariesonly=true, on purpose. A tstats that falls back to raw events
@@ -237,10 +270,12 @@ def _dm_edges(s: dict) -> str:
         where.append("%s=%s" % (s["dm_action_field"], _q(s["action_allowed"])))
     if s.get("dm_where"):
         where.append("(%s)" % s["dm_where"])
+    head = (" | head %d" % int(max_rows)) if max_rows > 0 else ""
     return (
         "tstats summariesonly=true count AS sessions, min(_time) AS edge_first_seen, "
         "max(_time) AS edge_last_seen FROM datamodel=%s%s BY %s"
         % (model, (" WHERE " + " ".join(where)) if where else "", ", ".join(fields))
+        + head
         + " | rename %s AS src_ip, %s AS dest_ip, %s AS port, %s AS protocol" % fields
         + " | eval src_ip = lower(src_ip), dest_ip = lower(dest_ip), port = tonumber(port),"
           " protocol = lower(coalesce(protocol, \"tcp\"))"
@@ -249,6 +284,21 @@ def _dm_edges(s: dict) -> str:
           " max(edge_last_seen) AS edge_last_seen BY src_ip, dest_ip, port, protocol"
         + " | fields src_ip, dest_ip, port, protocol, sessions, edge_first_seen, edge_last_seen"
     )
+
+
+def _bounded_edges(s: dict, max_rows: int = VALIDATION_MAX_ROWS) -> str:
+    """Bounded edge reduction for interactive validation (test/preview) only.
+
+    Inserts a head cap immediately after the generating search or tstats so
+    interactive checks on large enterprise firewall volumes stay fast and
+    bounded. Scheduled collection always calls edges_definition(s) directly.
+    """
+    if not configured(s):
+        return edges_definition(s)
+    cap = max(1, min(int(max_rows), VALIDATION_MAX_ROWS))
+    if s.get("mode") == "datamodel":
+        return _dm_edges(s, max_rows=cap)
+    return _index_edges(s, max_rows=cap)
 
 
 def entry_points_definition(s: dict) -> str:
@@ -282,22 +332,25 @@ def macros(s: dict) -> dict:
         "riskability_fw_edges": edges_definition(s),
         "riskability_fw_entry_points": entry_points_definition(s),
         "riskability_fw_fresh_days": str(int(s["fresh_days"])),
+        "riskability_fw_lookback_days": str(int(s["lookback_days"])),
         "riskability_fw_stale_days": str(int(s["stale_days"])),
         "riskability_fw_identity_grace_days": str(int(s["identity_grace_days"])),
     }
 
 
 def preview_search(s: dict, limit: int = 100) -> str:
-    """The top edges the reduction yields, for a person to read before saving.
+    """Bounded top edges the reduction yields, for a person to read before saving.
 
     The count the test reports says whether the mapping works; the rows say
     whether it maps the RIGHT things, which a count cannot: a port field that
     actually holds the source port produces a plausible count and a useless
     graph. Sorted by sessions so the busiest edges, the ones most likely to
-    matter, come first.
+    matter, come first. Input rows and output count are strictly capped so
+    large enterprise sites never exhaust search memory during validation.
     """
-    return ("| " + edges_definition(s)
-            + " | sort %d - sessions" % int(limit)
+    n = max(1, min(int(limit), PREVIEW_MAX_LIMIT))
+    return ("| " + _bounded_edges(s, VALIDATION_MAX_ROWS)
+            + " | sort %d - sessions" % n
             + " | eval first_seen = strftime(edge_first_seen, \"%Y-%m-%d %H:%M\"),"
               " last_seen = strftime(edge_last_seen, \"%Y-%m-%d %H:%M\")"
             + " | table src_ip, dest_ip, port, protocol, sessions, first_seen, last_seen")
@@ -305,6 +358,6 @@ def preview_search(s: dict, limit: int = 100) -> str:
 
 def test_search(s: dict) -> str:
     """A bounded search a person can run to see whether the source yields edges."""
-    return "| " + edges_definition(s) \
+    return "| " + _bounded_edges(s, VALIDATION_MAX_ROWS) \
         + " | stats count AS edges, dc(src_ip) AS sources, dc(dest_ip) AS destinations, " \
           "max(edge_last_seen) AS newest_edge"

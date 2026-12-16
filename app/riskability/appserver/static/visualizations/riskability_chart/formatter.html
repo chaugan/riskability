@@ -6,6 +6,7 @@
   <splunk-control-group label="Chart type">
     <splunk-select name="display.visualizations.custom.riskability.riskability_chart.chartType"
                    value="treemap">
+      <option value="metric">Headline metric from a single value</option>
       <option value="treemap">Treemap - columns: label, value</option>
       <option value="sankey">Sankey - columns: source, target, value</option>
       <option value="heatmap">Heatmap - columns: x, y, value</option>
@@ -19,7 +20,7 @@
   </splunk-control-group>
 
   <splunk-control-group label="Value label"
-                        help="What one unit means, e.g. &quot;CVEs&quot;. Shown in tooltips.">
+                        help="What one unit means, e.g. &quot;CVEs&quot;. Shown below headline metrics and in chart tooltips.">
     <splunk-text-input name="display.visualizations.custom.riskability.riskability_chart.valueLabel"
                        value="CVEs"></splunk-text-input>
   </splunk-control-group>

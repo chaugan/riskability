@@ -16,6 +16,8 @@ username = <string>
 # Only used when auth_type = basic.
 model = <string>
 # The model name exactly as the endpoint reports it in /v1/models.
+endpoint_fingerprint = <string>
+# Stored by the AI settings handler to identify changes to the endpoint.
 bert_url = <string>
 # Optional. Base URL of the MITRE ATT&CK tactic classifier sidecar (the
 # FastAPI service exposing /health and /classify). Empty means the pipeline

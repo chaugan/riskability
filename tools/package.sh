@@ -13,6 +13,13 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DIST="$ROOT/dist"
+# Isolated builds preserve previous release artifacts. Accept only a fresh
+# directory underneath dist, never an arbitrary recursive deletion target.
+if [ -n "${RISKABILITY_BUILD_DIR:-}" ]; then
+  [[ "$RISKABILITY_BUILD_DIR" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || exit 2
+  DIST="$DIST/$RISKABILITY_BUILD_DIR"
+  [ ! -e "$DIST" ] && [ ! -L "$DIST" ] || { echo "Build directory exists" >&2; exit 2; }
+fi
 VERSION=$(awk -F'= *' '/^version/{print $2; exit}' "$ROOT/app/riskability/default/app.conf")
 APPS=(riskability TA-riskability TA-riskability-indexes TA-riskability-ai)
 
@@ -20,13 +27,14 @@ APPS=(riskability TA-riskability TA-riskability-indexes TA-riskability-ai)
 # always built from the tree being packaged. It shipped stale once already --
 # as two wrapper scripts around a tool that was never in the package at all.
 "$ROOT/tools/make-feedbuilder.sh"
+python3 "$ROOT/tools/make-source-kit.py"
 
 # Rebuilds the ECharts bundle and bumps the app build if it changed. The build
 # number is the cache key for a year-long Cache-Control, so this must happen
 # before the version is read below.
 "$ROOT/tools/build-viz.sh"
 
-rm -rf "$DIST"
+if [ -z "${RISKABILITY_BUILD_DIR:-}" ]; then rm -rf "$DIST"; fi
 mkdir -p "$DIST"
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
@@ -59,6 +67,9 @@ for app in "${APPS[@]}"; do
   # terms on trust. Copied at package time rather than committed three times,
   # so there is one licence file in the tree and it cannot drift.
   cp "$ROOT/LICENSE" "$STAGE/$app/LICENSE"
+  if [ "$app" = riskability ]; then
+    cp "$ROOT/docs/enterprise-deployment.md" "$STAGE/$app/enterprise-deployment.md"
+  fi
 
   # The vendored SDK carries an optional AI subpackage this app never imports.
   # It needs Python 3.10 syntax, so it does not even parse on the interpreter
@@ -208,6 +219,29 @@ need riskability "riskability/static/appIcon_2x.png"               "72px app ico
 need riskability "riskability/default/data/ui/views/riskability_admin.xml"       "feed administration, admin-only view"
 need riskability "riskability/default/data/ui/views/riskability_ai_settings.xml" "the AI analysis settings, admin-only view"
 need riskability "riskability/default/data/ui/views/riskability_escalations.xml" "escalation rule switches, admin-only view"
+need riskability "riskability/default/data/ui/views/riskability_capacity.xml" "firewall capacity"
+need riskability "riskability/appserver/static/riskability_capacity.js" "capacity dashboard logic"
+need riskability "riskability/appserver/static/riskability_capacity.css" "capacity dashboard styles"
+for module in riskability/traffic riskability/traffic_jobs riskability/traffic_store riskability/segments riskability_traffic_cmd riskability_subnets_cmd riskability_segments_cmd; do
+  need riskability "riskability/bin/$module.py" "firewall processing"
+done
+need riskability "riskability/default/data/ui/views/riskability_sources.xml" "source administration"
+need riskability "riskability/default/data/ui/views/riskability_evidence.xml" "collector evidence"
+need riskability "riskability/appserver/static/riskability_routes.js" "interactive route map"
+need riskability "riskability/appserver/static/riskability_routes.css" "route map presentation styles"
+need riskability "riskability/appserver/static/riskability_sources.js" "source administration script"
+need riskability "riskability/appserver/static/riskability_sources.css" "source administration styles"
+need riskability "riskability/bin/riskability_sources_rest.py" "preview and publication endpoint"
+need riskability "riskability/bin/riskability_sources_cmd.py" "indexed source refresh command"
+need riskability "riskability/bin/riskability/source_adapters.py" "source adapters"
+need riskability "riskability/bin/riskability/sources.py" "identity and reconciliation"
+need riskability "riskability/bin/riskability/source_store.py" "source state persistence"
+need riskability "riskability/bin/riskability/source_api.py" "scheduled HTTPS adapters"
+need riskability "riskability/bin/riskability/source_vendor.py" "inventory provider protocols"
+need riskability "riskability/bin/riskability/source_inbox.py" "monitored source directories"
+need riskability "riskability/bin/riskability/source_automation.py" "credential and scheduling policy"
+need riskability "riskability/appserver/static/scripts/riskability-sources.zip" "offline source delivery kit"
+need riskability "riskability/bin/riskability_ingest_rest.py" "source-scoped push receiver"
 need riskability "riskability/default/data/ui/views/riskability_firewall.xml"    "firewall data source, admin-only view"
 need riskability "riskability/appserver/static/riskability_admin.js"             "the feed page script"
 need riskability "riskability/appserver/static/riskability_ai.js"                "the AI settings script"
@@ -341,7 +375,9 @@ fi
 # "the submission was rejected" into a build failure. Skipped LOUDLY when the
 # dev container is down: a check that silently does nothing is worse than one
 # that is absent.
-if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx riskability-splunk; then
+if [ "${RISKABILITY_OFFLINE:-0}" = "1" ]; then
+  echo "Offline verification. Skipping container-based SLIM validation."
+elif docker ps --format '{{.Names}}' 2>/dev/null | grep -qx riskability-splunk; then
   for app in "${APPS[@]}"; do
     docker cp "$DIST/${app}-${VERSION}.tar.gz" riskability-splunk:/tmp/ >/dev/null 2>&1
     out=$(docker exec -u splunk riskability-splunk /opt/splunk/bin/slim validate \

@@ -1,0 +1,94 @@
+<dashboard version="1.1" theme="dark" script="riskability_help.js,riskability_sources.js" stylesheet="application.css,riskability_admin.css,riskability_sources.css">
+  <label>Data sources</label>
+  <description>Configure external inventory and evidence sources alongside automatic swinv collection, preview impact, and confirm every change before applying.</description>
+
+  <row>
+    <panel>
+      <html>
+        <div class="rk-help-note rk-src-intro" role="note">
+          <strong>How does your inventory arrive?</strong>
+          <p>You do not need to onboard swinv. Its automatic collection continues separately. Choose a transport for each external source.</p>
+          <div class="rk-src-choices">
+            <div><b>Already in Splunk</b>Choose Splunk index to read new events on a schedule. Use a CIM profile if your events already have CIM fields.</div>
+            <div><b>Available through a vendor API</b>Choose HTTPS API to let Riskability fetch updates. Preview contacts the provider.</div>
+            <div><b>Exported regularly</b>Choose Directory dropbox for files or HTTP push for direct delivery. Download the sender and guides below to automate delivery.</div>
+            <div><b>One export to import</b>Choose File or pasted export for a single batch. Each later export needs another manual import.</div>
+          </div>
+        </div>
+
+        <div id="riskability-sources-admin">
+          <div class="rk-loading" role="status" aria-live="polite">Loading data sources...</div>
+        </div>
+
+        <div class="rk-help rk-src-guide rk-help-note">
+          <h3>Operator guide for external data sources</h3>
+          <p>
+            Riskability normalizes external feeds on this search head. File, index, directory, and push transports stay local, while HTTPS API sources send scheduled HTTPS requests only to endpoints you explicitly configure. Each source declares a coverage scope, a priority from 1 to 100 where higher numbers win per asset and record kind, and a staleness window in hours.
+          </p>
+
+          <h4>Loading file and pasted exports</h4>
+          <p>
+            Choose <b>File or pasted export</b> as the transport when importing CSV, JSON, or NDJSON exports from Defender, Intune, SCCM, CrowdStrike, Tenable, Qualys, ServiceNow, osquery, Tanium, CycloneDX, or SPDX. Select a local file or paste rows directly into the export box.
+          </p>
+          <ul>
+            <li><b>Delta mode</b> applies incremental additions, updates, and explicit removals by stable identity. Unmentioned records stay in place.</li>
+            <li><b>Snapshot mode</b> replaces only the records owned by this source and scope after you confirm completeness and provide the expected input row count. Incomplete exports and outages retain the last valid state so missing pages never close open findings.</li>
+            <li><b>Heartbeat mode</b> advances last contact time without replacing or removing inventory records.</li>
+            <li><b>Sequence numbers</b> increase by one on each accepted batch so out-of-order deliveries are caught before apply.</li>
+          </ul>
+
+          <h4>Connecting indexed Splunk sources</h4>
+          <p>
+            Choose <b>Splunk index</b> when events already land in an index on this deployment, including Splunk CIM Inventory, Endpoint Ports, Network Traffic, or Vulnerabilities sourcetypes. Name the index, sourcetype, lookback window in days, and schedule interval in minutes.
+          </p>
+          <ul>
+            <li>Indexed sources always run in delta mode on the configured schedule (5 to 10080 minutes in multiples of 5). No file upload is required.</li>
+            <li>Records are never deleted solely because an asset did not appear in a recent incremental search.</li>
+            <li>Use <b>Run now</b> to trigger an immediate incremental run or <b>Reconcile</b> to reread the configured lookback window when recovering missed updates or backfilling newly mapped fields.</li>
+          </ul>
+
+          <h4>Connecting HTTPS API sources</h4>
+          <p>
+            Choose <b>HTTPS API</b> to pull inventory or findings on a schedule from a complete HTTPS endpoint URL. Configure authentication (none, bearer, HTTP basic, OAuth 2.0 client credentials, custom header, or Tenable API keys), pagination, optional record path, and schedule interval.
+          </p>
+          <ul>
+            <li>Running <b>Preview impact</b> fetches the live HTTPS API endpoint so you can verify normalized records before saving.</li>
+            <li>API credentials are submitted outside the stored configuration and never displayed after save. Leaving the secret blank while editing retains the previous credential only for the same endpoint.</li>
+            <li>Enable <b>Snapshot mode</b> only when each pull returns the full population. The removal limit applies separately to each evidence type. Even at 100 percent, an empty snapshot or one that drops all software cannot replace the last valid inventory.</li>
+          </ul>
+
+          <h4>Using the directory dropbox</h4>
+          <p>
+            Choose <b>Directory dropbox</b> to poll a fixed inbox directory at <code>$SPLUNK_HOME/var/lib/riskability/inbox/&lt;source_id&gt;/</code> on a schedule. Preview and apply create the source configuration without requiring a file upload.
+          </p>
+          <ul>
+            <li>Write your CSV, JSON, or NDJSON export file first, then drop a <code>*.ready.json</code> manifest referencing that file with producer-provided batch mode (snapshot, delta, or heartbeat), batch ID, sequence, and observed time.</li>
+            <li>Configure the schedule interval and snapshot removal limit, and use <b>Run now</b> to process waiting manifests immediately.</li>
+          </ul>
+
+          <h4>Sending HTTP push batches</h4>
+          <p>
+            Choose <b>HTTP push</b> when an external pipeline delivers snapshot, delta, or heartbeat batches directly to <code>/services/riskability/ingest</code>. Preview and apply create the source configuration and store its source-scoped token.
+          </p>
+          <ul>
+            <li>Generate a random 32-byte hex token in the form and copy it before applying. Rotate the token later by entering or generating a new value and running preview and apply.</li>
+            <li>Producers authenticate to Splunk and POST a JSON payload containing <code>source_id</code>, <code>token</code>, and <code>batch</code>.</li>
+          </ul>
+
+          <h4>Field mapping and identity crosswalk</h4>
+          <p>
+            Map canonical Riskability fields such as <code>kind</code>, <code>device_id</code>, <code>hostname</code>, <code>name</code>, <code>version</code>, <code>type</code>, <code>purl</code>, <code>cpes</code>, <code>path</code>, <code>observed_at</code>, and <code>record_id</code> to source field names. Prefix a value with <code>=</code> to supply a fixed literal such as <code>=software</code>.
+          </p>
+          <p>
+            Use the <b>Identity crosswalk</b> to link a collector's native device ID to a stable shared Riskability asset alias. Riskability never merges devices by hostname or IP address alone because names and addresses change across networks and rebuilds.
+          </p>
+
+          <h4>Health states, pausing, and resuming</h4>
+          <p>
+            Health badges report Healthy, Waiting, Paused, Stale, Overdue, or Error along with last attempt, last success, last data, consecutive failure count, and next scheduled run. Pausing stops scheduled or manual imports for that source while retaining its last valid data, and resuming restores updates without reconfiguration.
+          </p>
+        </div>
+      </html>
+    </panel>
+  </row>
+</dashboard>

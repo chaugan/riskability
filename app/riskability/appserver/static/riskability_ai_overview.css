@@ -1,6 +1,18 @@
 /* Styles for the AI prioritization overview (see riskability_ai_overview.js).
    Shared visual language with the configuration app's AI page. */
 
+.rk-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
 .rk-ai-summary {
     display: flex;
     flex-wrap: wrap;
@@ -14,6 +26,29 @@
     border-radius: 6px;
     padding: 12px 14px;
     background: rgba(255, 255, 255, 0.03);
+}
+
+.rk-ai-tile-warn {
+    border-color: #b08c1a;
+    background: rgba(248, 190, 52, 0.08);
+}
+
+.rk-ai-tile-warn .rk-ai-num {
+    color: var(--rk-warning);
+}
+
+.rk-ai-freshness-warn {
+    border-left: 3px solid #f8be34;
+    background: rgba(248, 190, 52, 0.08);
+    padding: 9px 12px;
+    margin: 0 0 12px;
+    font-size: 12px;
+    color: var(--rk-body);
+    line-height: 1.5;
+}
+
+.rk-ai-freshness-warn b {
+    color: var(--rk-warning);
 }
 
 .rk-ai-num {
@@ -48,10 +83,7 @@
 /* WHY is the column people read, so it gets the width, and it gets it as a
    share of the viewport rather than in pixels: a fixed 760px on a narrow
    window pushes the table past the edge and the whole page grows a horizontal
-   scrollbar, which on a table of prose is unusable. clamp() gives it up to
-   ~70% more than it had on a wide screen and lets it shrink first on a small
-   one, with long tokens (paths, URLs) allowed to break rather than to widen
-   the cell. */
+   scrollbar, which on a table of prose is unusable. */
 .rk-ai-table { width: 100%; table-layout: auto; }
 .rk-ai-table td { overflow-wrap: anywhere; word-break: break-word; }
 .rk-ai-table-wrap { max-width: 100%; overflow-x: auto; }
@@ -87,11 +119,24 @@
 }
 
 /* CVE id column: monospace + clickable link */
+.rk-ai-cve-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+}
+
 .rk-ai-cve a {
     color: #5b9bd5;
     text-decoration: none;
     font-family: Monaco, Consolas, monospace;
     font-size: 13px;
+}
+
+.rk-ai-cve a.rk-ai-findings-link {
+    font-family: inherit;
+    font-size: 11px;
+    color: #8fb8dd;
 }
 
 .rk-ai-cve a:hover {
@@ -103,16 +148,14 @@
     font-size: 12px;
     color: #b9c2cc;
     margin-top: 2px;
-    max-width: 320px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    max-width: 420px;
+    word-break: break-word;
 }
 
 /* Signal badges (severity · KEV · EPSS · exposure) */
 .rk-ai-signals {
     font-size: 11px;
-    color: #7a8794;
+    color: #8d99a6;
     margin-top: 2px;
 }
 
@@ -152,9 +195,12 @@
 .rk-ai-filter-btn.rk-ai-p3.rk-ai-filter-active { background: #3f6e8c; border-color: #66aaff; }
 .rk-ai-filter-btn.rk-ai-p4.rk-ai-filter-active { background: #4a5560; border-color: #8899aa; }
 
+.rk-ai-cve-filter-host {
+    margin: 6px 0;
+}
+
 /* Software column: the product is the heading, vendor and installed version
-   sit under it. Bounded so a long publisher string cannot push the rationale
-   off the page, and wrapping rather than clipping so nothing is unreadable. */
+   sit under it. */
 .rk-ai-sw {
     max-width: 220px;
     word-break: break-word;
@@ -165,17 +211,12 @@
     font-weight: 600;
 }
 
-/* The advisory title wraps. It was cut at 90 characters in JavaScript before,
-   which left most advisories ending mid-sentence with no way to see the rest. */
-.rk-ai-title {
-    max-width: 420px;
-    word-break: break-word;
+.rk-ai-asset {
+    margin-top: 2px;
+    font-size: 11px;
 }
 
-
-
-/* On-demand explanation. The button sits in the Why cell and is replaced by
-   the answer, so a row that has been explained stops offering to explain it. */
+/* On-demand explanation */
 .rk-ai-explain {
     margin-top: 8px;
     background: none;
@@ -187,8 +228,8 @@
     cursor: pointer;
 }
 
-.rk-ai-explain:hover { border-color: #5b9bd5; }
-.rk-ai-explain[disabled] { color: #6b7681; cursor: default; }
+.rk-ai-explain:hover:not(:disabled) { border-color: #5b9bd5; }
+.rk-ai-explain[disabled] { color: #6b7681; cursor: default; opacity: 0.7; }
 
 .rk-ai-explanation {
     margin-top: 8px;
@@ -197,20 +238,87 @@
     line-height: 1.5;
 }
 
-/* The sea chart. Fixed height so the page does not reflow while the chart
-   initialises, and wide enough that five bands and their stems are legible. */
+.rk-ai-explain-status {
+    margin-top: 6px;
+    padding: 5px 8px;
+    border-left: 3px solid #5b9bd5;
+    background: rgba(91, 155, 213, 0.08);
+    font-size: 11px;
+    color: #d0d9e2;
+}
+
+.rk-ai-explain-warn {
+    border-left: 3px solid #f8be34;
+    background: rgba(248, 190, 52, 0.09);
+    color: #f3d58d;
+    padding: 5px 8px;
+}
+
+.rk-ai-explain-error {
+    border-left-color: var(--rk-danger);
+    background: rgba(220, 78, 65, 0.12);
+    color: #f2b4ae;
+}
+
+/* The sea chart and its keyboard/screen-reader equivalent */
 .rk-ai-sea {
     width: 100%;
     height: 260px;
 }
 
-/* ---------------------------------------------------------------------------
-   Pager. The table used to render every analysed CVE at once; on the fleet
-   this was built against that was 5,753 rows and a page over a million pixels
-   tall. Rendered above the table always, and below it as well once there is
-   more than one page.
-   --------------------------------------------------------------------------- */
+.rk-ai-sea-alt {
+    margin-top: 10px;
+    border-top: 1px solid #2f3a44;
+    padding-top: 8px;
+}
 
+.rk-ai-sea-alt > summary {
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+    color: #b9c2cc;
+    padding: 4px 0;
+    list-style: revert;
+}
+
+.rk-ai-sea-alt > summary:hover {
+    color: #fff;
+}
+
+.rk-ai-sea-table {
+    margin: 8px 0 10px;
+    max-width: 360px;
+}
+
+.rk-ai-sea-table th,
+.rk-ai-sea-table td {
+    padding: 4px 12px 4px 0;
+}
+
+.rk-ai-stem-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.rk-ai-stem-btn {
+    background: #1e262e;
+    border: 1px solid #3c4a57;
+    color: #d6dee6;
+    border-radius: 4px;
+    padding: 3px 9px;
+    font-size: 12px;
+    font-family: Monaco, Consolas, monospace;
+    cursor: pointer;
+}
+
+.rk-ai-stem-btn.rk-ai-p0 { border-left: 3px solid #b3121f; background: #1e262e; }
+.rk-ai-stem-btn.rk-ai-p1 { border-left: 3px solid #d2641f; background: #1e262e; }
+.rk-ai-stem-btn:hover { border-color: #5b9bd5; color: #fff; }
+.rk-ai-stem-btn.rk-ai-filter-active { background: #2a3a4a; border-color: #5b9bd5; color: #fff; }
+
+/* Pager */
 .rk-ai-pager {
     display: flex;
     flex-wrap: wrap;
@@ -248,9 +356,6 @@
 
 .rk-ai-pager-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); }
 
-/* Disabled rather than hidden: controls that vanish at the ends of a range
-   move the ones next to them, and a reader paging quickly then clicks the
-   wrong thing. */
 .rk-ai-pager-btn:disabled {
     opacity: 0.35;
     cursor: default;
@@ -267,24 +372,13 @@
     padding: 0 4px;
 }
 
-/* ---------------------------------------------------------------------------
-   How this page works. Collapsed by default except the first section: the
-   people who need it need it once, and the people who do not are here to read
-   the queue.
-   --------------------------------------------------------------------------- */
-
-/* The same contract as every other explanatory block in the app: an amber
-   marker down the side, and it disappears with the Panel notes toggle. This is
-   the app talking about itself, which is exactly what that switch is for. The
-   sections stay individually collapsible underneath, because a reader who
-   wants the notes on does not necessarily want the whole scoring table open
-   every time they load the queue. */
+/* How this page works */
 .rk-ai-method-card {
     margin-bottom: 14px;
     border-left: 3px solid #f8be34;
 }
 
-.rk-ai-method-card > h3 { color: #f8be34; }
+.rk-ai-method-card > h3 { color: var(--rk-warning); }
 
 body.rk-help-off .rk-ai-method-card { display: none; }
 
@@ -328,8 +422,6 @@ body.rk-help-off .rk-ai-method-card { display: none; }
     white-space: nowrap;
 }
 
-/* Schema key names in the "what comes back" table: they are literal JSON
-   keys, so they are set in the mono face rather than left to read as prose. */
 .rk-ai-schema {
     font-family: Consolas, "Liberation Mono", Menlo, monospace;
     font-size: 11px;
@@ -337,10 +429,6 @@ body.rk-help-off .rk-ai-method-card { display: none; }
     white-space: normal;
 }
 
-/* A contradiction between an answer and the evidence it was given. Amber, not
-   red: the rationale above it is still worth reading, and red here would read
-   as "this finding is dangerous" on a page where every other red mark means
-   exactly that. */
 .rk-ai-ungrounded {
     margin-top: 6px;
     padding: 5px 8px;
@@ -350,12 +438,11 @@ body.rk-help-off .rk-ai-method-card { display: none; }
     color: #cfd6dd;
 }
 
-.rk-ai-ungrounded b { color: #f8be34; }
-
+.rk-ai-ungrounded b { color: var(--rk-warning); }
 
 /* The rendered explanation. Markdown from the model, built as DOM. */
 .rk-ai-explanation h3, .rk-ai-explanation h4, .rk-ai-explanation h5 {
-    font-size: 12px; font-weight: 700; margin: 10px 0 4px; color: #f2f4f5;
+    font-size: 12px; font-weight: 700; margin: 10px 0 4px; color: var(--rk-ink);
 }
 .rk-ai-explanation p { margin: 6px 0; }
 .rk-ai-explanation ul, .rk-ai-explanation ol { margin: 4px 0 6px 18px; }
@@ -370,10 +457,21 @@ body.rk-help-off .rk-ai-method-card { display: none; }
 }
 .rk-ai-explain-meta { margin: 4px 0 0; font-size: 11px; }
 
-
-/* Sort and filter on the queue. */
-.rk-ai-sortable { cursor: pointer; user-select: none; white-space: nowrap; }
-.rk-ai-sortable:hover { color: #fff; }
+/* Sort buttons and filter row on the queue */
+.rk-ai-sort-btn {
+    background: none;
+    border: none;
+    padding: 2px 4px;
+    margin: -2px -4px;
+    color: inherit;
+    font: inherit;
+    text-transform: inherit;
+    letter-spacing: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+    border-radius: 3px;
+}
+.rk-ai-sort-btn:hover { color: #fff; }
 .rk-ai-sorted { color: #fff; }
 .rk-ai-sort-arrow { font-size: 10px; opacity: 0.8; }
 .rk-ai-filter-row { display: flex; gap: 8px; align-items: center; margin: 8px 0 2px; }
@@ -382,12 +480,22 @@ body.rk-help-off .rk-ai-method-card { display: none; }
     background: rgba(255,255,255,0.04); border: 1px solid #3c4a57; border-radius: 4px;
     color: #d6dde4; padding: 5px 9px; font-size: 12px;
 }
-.rk-ai-filter-input:focus { outline: none; border-color: #2a86c4; }
 
+/* Visible keyboard focus indicators across all interactive AI controls */
+.rk-ai-filter-btn:focus-visible,
+.rk-ai-filter-input:focus-visible,
+.rk-ai-pager-btn:focus-visible,
+.rk-ai-explain:focus-visible,
+.rk-ai-sort-btn:focus-visible,
+.rk-ai-stem-btn:focus-visible,
+.rk-ai-cve a:focus-visible,
+.rk-ai-method > summary:focus-visible,
+.rk-ai-sea-alt > summary:focus-visible {
+    outline: 2px solid #5b9bd5;
+    outline-offset: 2px;
+}
 
-/* A saved explanation exists for this row. Green is used nowhere else on this
-   page, and here it means exactly one thing: an answer is already stored, so
-   opening it costs no model call. */
+/* A saved explanation exists for this row */
 .rk-ai-explain-controls { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 .rk-ai-saved { background: #2f7d32; border-color: #3fa145; color: #fff; }
 .rk-ai-saved:hover { background: #3a9440; }

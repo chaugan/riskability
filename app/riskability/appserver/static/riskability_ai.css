@@ -16,7 +16,8 @@
     gap: 4px;
 }
 
-.rk-ai-field > span {
+.rk-ai-field > span,
+.rk-ai-field > label {
     font-size: 12px;
     font-weight: 600;
     color: #b9c2cc;
@@ -30,6 +31,10 @@
 
 .rk-ai-field.rk-ai-check > span {
     font-weight: 400;
+}
+
+.rk-ai-notice {
+    margin-top: 10px;
 }
 
 /* The dispatch command box */

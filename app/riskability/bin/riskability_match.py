@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from urllib.parse import quote_plus
 from typing import Dict, Iterable, List, Sequence, Tuple
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
@@ -32,8 +33,23 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
 from splunklib.searchcommands import Configuration, EventingCommand, Option, dispatch  # noqa: E402
 from splunklib.searchcommands.validators import Boolean  # noqa: E402
 
+import uuid
 from riskability import importer as importerlib  # noqa: E402
 from riskability import match as matchlib  # noqa: E402
+
+def _in_batches(values, max_bytes=5500):
+    """Leave room in KV GET URLs for filters, paging and the request path."""
+    batch, size = [], 0
+    for value in values:
+        length = len(quote_plus(json.dumps(value))) + 4
+        if batch and size + length > max_bytes:
+            yield batch
+            batch, size = [], 0
+        batch.append(value)
+        size += length
+    if batch:
+        yield batch
+
 
 RANGES_COLLECTION = "riskability_ranges"
 NOTAFFECTED_COLLECTION = "riskability_notaffected"
@@ -114,6 +130,8 @@ class RiskabilityMatchCommand(EventingCommand):
         super().__init__()
         self._advisory_cache: Dict[str, dict] = {}
         self._generation = None
+        self._match_id = uuid.uuid4().hex
+        self._progress = {}
         # Caches that live for the whole command invocation rather than for one
         # protocol chunk. Splunk hands a chunked command 50,000 rows at a time,
         # so on a large fleet transform() is called many times -- and every one
@@ -165,7 +183,7 @@ class RiskabilityMatchCommand(EventingCommand):
     def _candidates(self, wanted: Dict[str, set]) -> None:
         """Fetch ranges and not-affected rows for identities not already held.
 
-        One query per ecosystem with an ``$in`` on the package names, rather
+        Bounded queries per ecosystem with an ``$in`` on the package names, rather
         than one query per inventory row -- and only for names this command has
         not already asked about. A name that returned nothing is remembered too:
         most installed packages have no advisory at all, and re-asking for them
@@ -175,8 +193,7 @@ class RiskabilityMatchCommand(EventingCommand):
             names = sorted(n for n in packages if (ecosystem, n) not in self._fetched)
             if not names:
                 continue
-            for i in range(0, len(names), 1000):
-                batch = names[i:i + 1000]
+            for batch in _in_batches(names):
                 q = {"gen": self._gen(), "ecosystem": ecosystem,
                      "package": {"$in": batch}}
                 self._stats["kv_queries"] += 2
@@ -190,8 +207,7 @@ class RiskabilityMatchCommand(EventingCommand):
 
     def _advisories(self, advisory_ids: Sequence[str]) -> Dict[str, dict]:
         missing = [a for a in set(advisory_ids) if a not in self._advisory_cache]
-        for i in range(0, len(missing), 1000):
-            batch = missing[i:i + 1000]
+        for batch in _in_batches(missing):
             q = {"gen": self._gen(), "advisory_id": {"$in": batch}}
             for row in self._query_all(ADVISORIES_COLLECTION, q):
                 self._advisory_cache[row.get("advisory_id", "")] = row
@@ -264,6 +280,8 @@ class RiskabilityMatchCommand(EventingCommand):
                 # lost -- and without the scan time the lifecycle cannot tell
                 # "still present in the latest scan" from "never seen again",
                 # which is the whole basis of mitigation detection.
+                finding["inventory_source"] = r.get("source_id") or "swinv"
+                finding["installation_id"] = r.get("installation_id", "")
                 finding["scanned_at"] = r.get("scanned_at", "")
                 # The resolved root, not the host's: an operator needs to see
                 # that a finding is about /snap/core18 rather than the machine.
@@ -296,34 +314,32 @@ class RiskabilityMatchCommand(EventingCommand):
                 f["kev_ransomware"] = a.get("kev_ransomware", "")
 
         for f in all_findings:
+            f["match_id"] = self._match_id
+            f["title"] = str(f.get("title") or "").replace('"', "'").replace("\n", " ").replace("\r", " ")
             yield f
 
-        # A receipt per host, INCLUDING hosts that produced nothing.
-        #
-        # Without this, "no findings arrived for host H" is indistinguishable
-        # from "the matcher never got to H" -- and the lifecycle reads the
-        # first as "everything on H was fixed". That is exactly how a silent
-        # fold-in failure closed 4,846 open findings and left a green
-        # dashboard. A host that matched clean has to be able to SAY so.
-        #
-        # Emitted per chunk rather than once at the end: a chunked command is
-        # called repeatedly and has no reliable last-call hook, so the counts
-        # are per chunk and the consumer sums them by host.
+        # A host can straddle protocol chunks. Only its final component can
+        # authorize a receipt. A truncated search therefore cannot close rows.
         if self.emit_receipts:
+            inputs = {r["hostname"]: r for r in records}
             for host, seen in host_counts.items():
-                # gen_record, not a bare dict.
-                #
-                # splunklib fixes the output field names from the FIRST record
-                # it writes and silently drops any key a later record adds --
-                # so a receipt emitted after the findings arrived as a row with
-                # every field blank, which is worse than not arriving at all:
-                # the consumer sees a record and learns nothing from it.
-                # gen_record registers the extra names so they survive.
+                row = inputs[host]
+                expected = int(row["components_expected"])
+                identity = (row["digest"], row["matcher_version"], expected)
+                previous, total, produced = self._progress.get(host, (identity, 0, 0))
+                total += seen
+                produced += produced_by_host.get(host, 0)
+                if previous != identity or total > expected:
+                    raise ValueError("Inconsistent inventory during match")
+                self._progress[host] = (identity, total, produced)
+                if total != expected or not self._gen():
+                    continue
                 yield self.gen_record(
-                    record_type="match_receipt",
-                    hostname=host,
-                    components_matched=seen,
-                    findings_produced=produced_by_host.get(host, 0),
+                    record_type="match_receipt", hostname=host, match_id=self._match_id,
+                    match_feed_gen=self._gen(), match_digest=row["digest"],
+                    input_digest=row.get("input_digest", ""),
+                    matcher_version=row["matcher_version"], components_expected=expected,
+                    components_matched=total, findings_produced=produced,
                 )
 
 

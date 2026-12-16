@@ -67,6 +67,9 @@ access = read : [ * ], write : [ admin, sc_admin ]
 [collections/riskability_aistate]
 access = read : [ * ], write : [ admin, sc_admin ]
 
+[collections/riskability_exceptions]
+access = read : [ * ], write : [ admin, sc_admin ]
+
 [collections/riskability_suppressions]
 access = read : [ * ], write : [ admin, power, sc_admin ]
 
@@ -98,3 +101,72 @@ access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
 # master switch.
 [collections/riskability_aiverdicts]
 access = read : [ * ], write : [ admin, sc_admin ]
+
+[collections/riskability_explain_jobs]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[commands/riskabilitysources]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[views/riskability_sources]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[collections/riskability_sourcecontrol]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[collections/riskability_sourcestate]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[collections/riskability_sourcecurrent]
+access = read : [ * ], write : [ admin, sc_admin ]
+
+[collections/riskability_sourcehead]
+access = read : [ * ], write : [ admin, sc_admin ]
+
+[collections/riskability_aicurrent]
+access = read : [ * ], write : [ admin, sc_admin ]
+
+[collections/riskability_serviceflows]
+access = read : [ * ], write : [ admin, sc_admin ]
+
+[collections/riskability_jobstate]
+access = read : [ * ], write : [ admin, sc_admin ]
+
+[collections/riskability_sourcehealth]
+access = read : [ * ], write : [ admin, sc_admin ]
+
+[collections/riskability_flowpacks]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[transforms/riskability_flowpacks_lookup]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[collections/riskability_segmentpacks]
+access = read : [ admin, sc_admin, riskability_route_analyst ], write : [ admin, sc_admin ]
+
+[transforms/riskability_segmentpacks_lookup]
+access = read : [ admin, sc_admin, riskability_route_analyst ], write : [ admin, sc_admin ]
+
+[commands/riskabilitytraffic]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[commands/riskabilitysubnets]
+access = read : [ admin, sc_admin, riskability_route_analyst ], write : [ admin, sc_admin ]
+
+[commands/riskabilitysegments]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[collections/riskability_trafficcontrol]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[transforms/riskability_trafficcontrol_lookup]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[collections/riskability_servicepages]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[collections/riskability_pairpages]
+access = read : [ admin, sc_admin, riskability_route_analyst ], write : [ admin, sc_admin ]
+
+[views/riskability_capacity]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]

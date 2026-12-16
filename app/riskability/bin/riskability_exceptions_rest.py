@@ -15,9 +15,8 @@ Everything the register records is a decision a person made, so every write
 also emits an audit event to an index. An index is append-only; a register that
 can be rewritten by whoever can write the register is not an audit trail.
 
-The endpoint never mutates riskability_findings_state. A separate reconciler
-stamps the flag onto findings, so there is one writer of that collection per
-concern and no race with the hourly jobs.
+Authorized changes also stamp the affected findings immediately. The scheduled
+reconciler remains authoritative for expiry and later inventory changes.
 """
 
 from __future__ import annotations
@@ -26,7 +25,6 @@ import json
 import os
 import sys
 import time
-import traceback
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
@@ -208,8 +206,26 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
                 "headers": {"Content-Type": "application/json"}}
 
     @staticmethod
-    def _service(token: str):
-        return client.connect(token=token, owner="nobody", app="riskability")
+    def _service(token: str, port=8089):
+        return client.connect(token=token, owner="nobody", app="riskability",
+                              host="localhost", port=port, scheme="https")
+
+    @staticmethod
+    def _permissions(caller):
+        """Resolve inherited grants using the caller session on every request."""
+        def content(path):
+            body = caller.get(path, output_mode="json").body.read()
+            return json.loads(body)["entry"][0]["content"]
+
+        caps = content("/services/authentication/current-context")["capabilities"]
+        if not isinstance(caps, list):
+            raise ValueError("Invalid capability list")
+        # Free has no user separation. Only an explicit server flag allows
+        # its implicit administrator, never a missing or failed context lookup.
+        free = not caps and str(content("/services/server/info").get("isFree")).lower() in ("1", "true")
+        manage = free or "riskability_accept_risk" in caps
+        return {"can_create": manage or "riskability_create_exception" in caps,
+                "can_manage": manage, "is_free": free}
 
     @staticmethod
     def _user(request: dict) -> str:
@@ -252,16 +268,27 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
             # it an auditor sees "accepted CVE-2024-X" with no idea whether it
             # was one host or four hundred.
             event["findings_affected"] = finding_count
-        try:
-            service.indexes[_audit_index(service)].submit(
-                json.dumps(event, sort_keys=True), sourcetype=AUDIT_SOURCETYPE)
-        except Exception:
-            # An audit that cannot be written must not silently succeed, but it
-            # must also not roll back a decision the operator already made and
-            # can see in the register. Surfaced in the response instead.
-            raise
+        # Same receiver as splunklib Index.submit, without requiring the
+        # destination index to be discoverable locally on this search head.
+        service.post("/services/receivers/simple", index=_audit_index(service),
+                     body=json.dumps(event, sort_keys=True), sourcetype=AUDIT_SOURCETYPE)
 
-    def _matching_findings(self, service, row: dict):
+    @staticmethod
+    def _pages(data, query, fields=None):
+        # Keyset pagination also works when revocation removes the current
+        # page from the set of rows matching exception_key.
+        query = dict(query)
+        while True:
+            args = dict(query=json.dumps(query), sort="_key:1", limit=500)
+            if fields:
+                args["fields"] = "_key," + fields
+            rows = data.query(**args)
+            yield from rows
+            if len(rows) < 500:
+                break
+            query["_key"] = {"$gt": rows[-1]["_key"]}
+
+    def _matching_findings(self, service, row: dict, fields=None):
         """The open findings an exception covers, right now.
 
         Used for the audit snapshot and to report back what the operator just
@@ -272,11 +299,8 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
             query = {"finding_key": row["finding_key"]}
         elif row["scope_kind"] == "host_cve":
             query["hostname"] = row["hostname"]
-        try:
-            data = service.kvstore[FINDINGS_STATE_COLLECTION].data
-            return data.query(query=json.dumps(query), limit=10000)
-        except Exception:
-            return []
+        data = service.kvstore[FINDINGS_STATE_COLLECTION].data
+        return self._pages(data, query, fields)
 
     # -- routes ------------------------------------------------------------
 
@@ -288,18 +312,40 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
 
         method = (request.get("method") or "GET").upper()
         try:
-            service = self._service(request.get("session", {}).get("authtoken"))
+            session = request.get("session") or {}
+            if not session.get("user") or not session.get("authtoken"):
+                return self._reply(403, {"error": "A Splunk session is required"})
+            port = (request.get("server") or {}).get("port") or 8089
+            service = self._service(session["authtoken"], port)
             if method == "GET":
+                if dict(request.get("query") or []).get("permissions") == "1":
+                    return self._reply(200, self._permissions(service))
                 return self._get(service, request)
             if method == "POST":
-                return self._post(service, request)
+                try:
+                    payload = json.loads(request.get("payload") or "{}")
+                except (TypeError, ValueError):
+                    raise BadRequest("body must be JSON")
+                if not isinstance(payload, dict) or not isinstance(payload.get("action", "create"), str):
+                    raise BadRequest("Expected an object with a string action")
+                action = payload.get("action", "create").strip()
+                if action not in ("preview", "create", "update", "reactivate", "revoke"):
+                    raise BadRequest("Unknown exception action")
+                rights = self._permissions(service)
+                required = "can_create" if action in ("preview", "create") else "can_manage"
+                if not rights[required]:
+                    return self._reply(403, {"error": "This role cannot perform that exception action"})
+                if action == "preview":
+                    return self._reply(200, self._preview(service, payload))
+                token = request.get("system_authtoken")
+                if not token:
+                    return self._reply(503, {"error": "Exception write service unavailable"})
+                return self._post(self._service(token, port), request, action, payload)
             return self._reply(405, {"error": f"{method} not supported"})
         except BadRequest as exc:
             return self._reply(400, {"error": str(exc)})
-        except Exception as exc:
-            return self._reply(
-                500, {"error": str(exc),
-                      "trace": traceback.format_exc(limit=6).split("\n")})
+        except Exception:
+            return self._reply(503, {"error": "Could not complete the request. Check the exception register before retrying."})
 
     def _get(self, service, request):
         """The register, with each row's effective state resolved."""
@@ -342,28 +388,30 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
         of a library being unreachable says nothing about the others.
         """
         cve = (payload.get("cve_id") or "").upper()
-        hosts = [h for h in (payload.get("hostnames") or []) if h]
-        keys = [k for k in (payload.get("finding_keys") or []) if k]
+        hosts = list(dict.fromkeys(h for h in (payload.get("hostnames") or []) if h))
+        keys = list(dict.fromkeys(k for k in (payload.get("finding_keys") or []) if k))
         data = service.kvstore[FINDINGS_STATE_COLLECTION].data
 
-        def count(query):
-            try:
-                return len(data.query(query=json.dumps(query), limit=10000))
-            except Exception:
-                return -1
+        errors = 0
 
-        out = {"cve_id": cve, "selected": len(keys)}
-        out["finding"] = len(keys)
-        out["host_cve"] = sum(
-            count({"status": "open", "cve_id": cve, "hostname": h}) for h in hosts)
-        out["fleet_cve"] = count({"status": "open", "cve_id": cve})
-        out["hosts"] = len(hosts)
+        out = {"cve_id": cve, "selected": len(keys), "finding": len(keys), "hosts": len(hosts)}
+        # One paged projection covers all host selections and fleet scope.
+        selected = set(hosts)
+        distinct = set()
+        total = covered = 0
         try:
-            fleet_rows = data.query(
-                query=json.dumps({"status": "open", "cve_id": cve}), limit=10000)
-            out["fleet_hosts"] = len({r.get("hostname") for r in fleet_rows})
+            for finding in self._pages(data, {"status": "open", "cve_id": cve}, "hostname"):
+                host = finding.get("hostname")
+                if host:
+                    distinct.add(host)
+                covered += int(host in selected)
+                total += 1
+            out.update(host_cve=covered, fleet_cve=total, fleet_hosts=len(distinct))
         except Exception:
-            out["fleet_hosts"] = 0
+            errors += 1
+            out.update(host_cve=-1, fleet_cve=-1, fleet_hosts=0)
+        if errors:
+            out["partial_error"] = True
         return out
 
     def _apply(self, service, row: dict, active: bool) -> int:
@@ -391,9 +439,7 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
             # than recomputing its scope, so a revoke still works after the
             # scope fields have been edited.
             try:
-                targets = data.query(
-                    query=json.dumps({"exception_key": row.get("exception_key")}),
-                    limit=10000)
+                targets = self._pages(data, {"exception_key": row.get("exception_key")})
             except Exception:
                 return 0
 
@@ -418,18 +464,10 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
                 continue
         return touched
 
-    def _post(self, service, request):
-        try:
-            payload = json.loads(request.get("payload") or "{}")
-        except Exception:
-            raise BadRequest("body must be JSON")
-
-        action = (payload.get("action") or "create").strip()
+    def _post(self, service, request, action, payload):
+        """Apply the exact action authorized by handle, with the original actor."""
         user = self._user(request)
         data = service.kvstore[EXCEPTIONS_COLLECTION].data
-
-        if action == "preview":
-            return self._reply(200, self._preview(service, payload))
 
         if action == "revoke":
             key = _require(payload, "exception_key")
@@ -465,6 +503,8 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
                     payload[field_name] = before.get(field_name, "")
                 if "expires_at" not in payload:
                     payload["expires_at"] = before.get("expires_at", "")
+                if "reason_kind" not in payload or payload.get("reason_kind") in (None, ""):
+                    payload["reason_kind"] = before.get("reason_kind", "compensating_control")
 
             row = _validate(payload)
             if action == "create":
@@ -499,7 +539,10 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
                 row["revoked_at"] = "" if action == "reactivate" else before.get("revoked_at", "")
                 row["revoked_by"] = "" if action == "reactivate" else before.get("revoked_by", "")
 
-            covered = self._matching_findings(service, row)
+            covered = kev = 0
+            for finding in self._matching_findings(service, row, "kev_added"):
+                covered += 1
+                kev += int(bool(finding.get("kev_added")))
             row["_key"] = key
             # insert for a new key, update for an existing one. batch_save
             # takes dicts and wraps them itself, so handing it a JSON string
@@ -515,13 +558,13 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
             self._stand_down_stale(data, row, _now())
             applied = self._apply(service, row, active=(state == "active"))
             self._audit(service, action, user, row, before=before,
-                        finding_count=len(covered))
+                        finding_count=covered)
             return self._reply(200, {
                 "ok": True, "exception_key": key,
                 "state": state,
-                "findings_affected": len(covered),
+                "findings_affected": covered,
                 "findings_applied": applied,
-                "kev_affected": sum(1 for f in covered if f.get("kev_added")),
+                "kev_affected": kev,
             })
 
         raise BadRequest(f"unknown action {action!r}")
@@ -564,10 +607,7 @@ class ExceptionsHandler(PersistentServerConnectionApplication):
         review date passed is a legitimate new decision, and that is the point
         of letting them lapse rather than deleting them.
         """
-        try:
-            rows = data.query(query=json.dumps({"match_key": match_key}), limit=200)
-        except Exception:
-            return None
+        rows = data.query(query=json.dumps({"match_key": match_key}), limit=200)
         for row in rows:
             if self._state_of(row, now) == "active":
                 return row

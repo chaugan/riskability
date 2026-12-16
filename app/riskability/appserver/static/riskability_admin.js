@@ -39,8 +39,7 @@
         var path = window.location.pathname;
         var i = path.indexOf("/app/");
         if (i < 0) return "";
-        var base = path.slice(0, i);          // e.g. /share/<token>/en-US
-        return base;
+        return path.slice(0, i);
     }
 
     function endpoint() {
@@ -61,10 +60,27 @@
         }
         return fetch(endpoint(), opts).then(function (r) {
             return r.text().then(function (text) {
-                var data;
-                try { data = JSON.parse(text); } catch (e) { data = { error: text }; }
-                if (!r.ok || data.error) {
-                    throw new Error(data.error || ("HTTP " + r.status));
+                var data = null;
+                var parsed = false;
+                if (text) {
+                    try {
+                        data = JSON.parse(text);
+                        parsed = data && typeof data === "object";
+                    } catch (e) {
+                        parsed = false;
+                    }
+                }
+                if (!r.ok) {
+                    if (r.status === 403) {
+                        throw new Error("Permission denied (HTTP 403). This action requires admin_all_objects.");
+                    }
+                    throw new Error((parsed && data.error) ? data.error : ("HTTP " + r.status));
+                }
+                if (!parsed) {
+                    throw new Error("Unexpected non-JSON response from server (HTTP " + r.status + ").");
+                }
+                if (data.error) {
+                    throw new Error(data.error);
                 }
                 return data;
             });
@@ -94,20 +110,97 @@
         return "rk-good";
     }
 
+    function pad2(n) {
+        return n < 10 ? "0" + n : String(n);
+    }
+
+    function formatClock(d) {
+        return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) +
+            " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+    }
+
+    function isBusyState(st) {
+        return ["queued", "importing", "cleaning", "fetching"].indexOf(st && st.state) >= 0;
+    }
+
     var root = document.getElementById("riskability-admin");
     if (!root) return;
 
-    function render(state) {
+    // Persistent UI references so 3-second polling only refreshes status and
+    // staged-list regions instead of discarding unsaved inputs, file picks,
+    // checkboxes, or keyboard focus.
+    var ui = null;
+    var onlineState = null;
+    var onlineCheckedAt = null;
+    var lastStagedKey = null;
+
+    function buildSkeleton(state) {
         root.textContent = "";
 
-        // ---- active feed ------------------------------------------------
-        var feed = state.feed;
-        var card = el("div", "rk-card");
-        card.appendChild(el("h3", null, "Active vulnerability feed"));
+        // ---- poll error region (shown only when a background poll fails) ----
+        var pollErr = el("div", "rk-poll-error");
+        pollErr.setAttribute("role", "status");
+        pollErr.setAttribute("aria-live", "polite");
+        root.appendChild(pollErr);
 
+        // ---- active feed card ----------------------------------------------
+        var feedCard = el("div", "rk-card");
+        feedCard.appendChild(el("h3", null, "Active vulnerability feed"));
+        var feedProgress = el("div", "rk-feed-progress");
+        feedProgress.setAttribute("role", "status");
+        feedProgress.setAttribute("aria-live", "polite");
+        var feedBody = el("div", "rk-feed-body");
+        feedCard.appendChild(feedProgress);
+        feedCard.appendChild(feedBody);
+        root.appendChild(feedCard);
+
+        // ---- index names card (built once; edits survive polls) ------------
+        var idx = buildIndexCard(state);
+        root.appendChild(idx.card);
+
+        // ---- staged bundles + upload card ----------------------------------
+        var stagedCard = el("div", "rk-card");
+        stagedCard.appendChild(el("h3", null, "Staged bundles"));
+        var dir = el("p", "rk-dim");
+        var dirCode = el("code", null, state.incoming_dir || "");
+        dir.appendChild(document.createTextNode("Copy bundles to "));
+        dir.appendChild(dirCode);
+        dir.appendChild(document.createTextNode(" on this search head, or upload one below."));
+        stagedCard.appendChild(dir);
+
+        var stagedList = el("div", "rk-staged-list");
+        stagedCard.appendChild(stagedList);
+
+        var upload = buildUploadSection();
+        stagedCard.appendChild(upload.wrap);
+        root.appendChild(stagedCard);
+
+        // ---- build scripts card (static; built once) -----------------------
+        root.appendChild(buildScriptsCard());
+
+        // ---- online fetch card (built once; never auto-probes) -------------
+        var online = buildOnlineCard();
+        root.appendChild(online.card);
+
+        ui = {
+            pollErr: pollErr,
+            feedProgress: feedProgress,
+            feedBody: feedBody,
+            idx: idx,
+            dirCode: dirCode,
+            stagedList: stagedList,
+            upload: upload,
+            online: online
+        };
+    }
+
+    function updateFeedCard(state) {
+        var feed = state.feed;
         var st = state.status || {};
+
+        ui.feedProgress.textContent = "";
         if (["queued", "importing", "cleaning"].indexOf(st.state) >= 0) {
-            var prog = el("div", "rk-status rk-warn");
+            var prog = el("div", "rk-status rk-warn rk-status-live");
             // Ranges and advisories together: the advisories load after the
             // ranges, and a percentage of ranges alone sat at 99% for the
             // whole advisory phase, which looked like a hang.
@@ -119,7 +212,7 @@
                 st.state === "queued"
                     ? "Queued - the feed worker starts within a minute"
                     : st.state === "cleaning"
-                        ? "Import complete - removing the previous feed…"
+                        ? "Import complete - removing the previous feed\u2026"
                         : "Importing " + (st.bundle_version || "") + " - " + pct + "%"));
             prog.appendChild(el("span", null,
                 " The feed below stays live and searchable until this finishes. " +
@@ -129,120 +222,113 @@
                     lr.toLocaleString() + " of " + er.toLocaleString() + " ranges, " +
                     la.toLocaleString() + " of " + ea.toLocaleString() + " advisories loaded"));
             }
-            card.appendChild(prog);
+            ui.feedProgress.appendChild(prog);
         } else if (st.state === "failed") {
-            var bad = el("div", "rk-status rk-bad");
+            var bad = el("div", "rk-status rk-bad rk-status-live");
             bad.appendChild(el("b", null, "The last import failed."));
             bad.appendChild(el("span", null,
                 " " + (st.error || "") + " The previous feed is still live and intact."));
-            card.appendChild(bad);
+            ui.feedProgress.appendChild(bad);
         }
+
+        ui.feedBody.textContent = "";
 
         // A truncated collection must never look like a healthy feed.
         var v = state.verify;
         if (v && v.consistent === false) {
-            var warn = el("div", "rk-status rk-bad");
+            var warn = el("div", "rk-status rk-bad rk-status-live");
             warn.appendChild(el("b", null, "The stored feed does not match what was imported."));
             warn.appendChild(el("span", null,
                 " Searches will under-report until this is corrected. Re-import the bundle."));
             warn.appendChild(el("div", "rk-dim", v.reason || ""));
-            card.appendChild(warn);
+            ui.feedBody.appendChild(warn);
         }
 
         if (!feed) {
-            var none = el("div", "rk-status rk-bad");
+            var none = el("div", "rk-status rk-bad rk-status-live");
             none.appendChild(el("b", null, "No feed imported."));
             none.appendChild(el("span", null,
                 " Riskability cannot report any vulnerability until a bundle is imported. " +
-                "Dashboards will show zero findings, which means “no data”, not “no risk”."));
-            card.appendChild(none);
-        } else {
-            var age = el("div", "rk-status " + ageClass(feed.imported_at));
-            age.appendChild(el("b", null, "Imported " + humanAge(feed.imported_at)));
-            age.appendChild(el("span", null,
-                " - an offline feed is only as current as its last import, so this number " +
-                "bounds how much the findings below can be trusted."));
-            card.appendChild(age);
-
-            // A bundle built while a source was unreachable is not obviously
-            // different from a complete one -- it just silently lacks, say,
-            // every known-exploited flag. The build host recorded what it
-            // could not reach; this is the only place anyone will read it.
-            if (feed.warnings && feed.warnings.length) {
-                var inc = el("div", "rk-status rk-warn");
-                inc.appendChild(el("b", null, "This bundle is incomplete."));
-                inc.appendChild(el("span", null,
-                    " The machine that built it could not reach every source, so findings "
-                    + "may be missing enrichment or whole ecosystems: "
-                    + feed.warnings.join("; ")
-                    + ". Rebuild it on a host that can reach those sources."));
-                card.appendChild(inc);
-            }
-
-            var dl = el("dl", "rk-facts");
-            [["Bundle", feed.bundle_version || feed.bundle_id],
-             ["Bundle id", feed.bundle_id],
-             ["Imported by", feed.imported_by || "unknown"],
-             ["Advisories", (feed.advisory_count || 0).toLocaleString()],
-             ["Affected ranges", (feed.range_count || 0).toLocaleString()],
-             ["Vendor “not affected”", (feed.notaffected_count || 0).toLocaleString()],
-             ["Support lifecycles", (feed.lifecycle_count || 0).toLocaleString()],
-             ["CWE → ATT&CK mappings", (feed.attack_count || 0).toLocaleString()],
-             ["…with a tactic", (feed.attack_with_tactics || 0).toLocaleString()]
-            ].forEach(function (pair) {
-                dl.appendChild(el("dt", null, pair[0]));
-                dl.appendChild(el("dd", null, pair[1]));
-            });
-            card.appendChild(dl);
-
-            // A bundle whose ATT&CK tactic fetch failed still carries a full
-            // set of CWE -> technique rows, so it imports cleanly and every
-            // count looks healthy. The only thing missing is which tactic each
-            // technique belongs to, and the only symptom is that the ATT&CK
-            // matrix is blank -- which reads as "nothing is exposed" rather
-            // than "the mapping never arrived". Say it here, where somebody is
-            // already looking at the feed, instead of leaving it to be found.
-            if ((feed.attack_count || 0) > 0 && !(feed.attack_with_tactics || 0)) {
-                var noTac = el("div", "rk-status rk-warn");
-                noTac.appendChild(el("b", null,
-                    "This bundle has no ATT&CK tactic mapping."));
-                noTac.appendChild(el("span", null,
-                    "The " + (feed.attack_count || 0).toLocaleString() + " CWE-to-technique " +
-                    "mappings are here, so the technique panels work, but nothing says which " +
-                    "tactic each technique belongs to - so the ATT&CK matrix on the MITRE " +
-                    "page is blank. That is a gap in the bundle, not an absence of exposure. " +
-                    "It happens when the build host could not reach the ATT&CK STIX data; " +
-                    "rebuild the bundle on a host that can and import it again."));
-                card.appendChild(noTac);
-            }
-
-            if (feed.sources && feed.sources.length) {
-                card.appendChild(el("h4", null, "Sources in this bundle"));
-                var tbl = el("table", "rk-table");
-                var thead = el("tr");
-                ["Source", "Records", "Fetched", "Licence"].forEach(function (h) {
-                    thead.appendChild(el("th", null, h));
-                });
-                tbl.appendChild(thead);
-                feed.sources.forEach(function (s) {
-                    var tr = el("tr");
-                    tr.appendChild(el("td", null, s.name));
-                    tr.appendChild(el("td", "rk-num", (s.records || 0).toLocaleString()));
-                    tr.appendChild(el("td", null, humanAge(s.fetched_at)));
-                    tr.appendChild(el("td", "rk-licence", s.licence || ""));
-                    tbl.appendChild(tr);
-                });
-                card.appendChild(tbl);
-            }
+                "Dashboards will show zero findings, which means \u201cno data\u201d, not \u201cno risk\u201d."));
+            ui.feedBody.appendChild(none);
+            return;
         }
-        root.appendChild(card);
 
-        // ---- index names -------------------------------------------------
-        //
-        // Plenty of organisations mandate an index naming scheme, and an app
-        // that hardcodes four names either gets forked locally or does not get
-        // installed. The names live in macros so every dashboard, saved search
-        // and the matcher follow from one place.
+        var age = el("div", "rk-status rk-status-live " + ageClass(feed.imported_at));
+        age.appendChild(el("b", null, "Imported " + humanAge(feed.imported_at)));
+        age.appendChild(el("span", null,
+            " - an offline feed is only as current as its last import, so this number " +
+            "bounds how much the findings below can be trusted."));
+        ui.feedBody.appendChild(age);
+
+        // A bundle built while a source was unreachable is not obviously
+        // different from a complete one -- it just silently lacks, say,
+        // every known-exploited flag. The build host recorded what it
+        // could not reach; this is the only place anyone will read it.
+        if (feed.warnings && feed.warnings.length) {
+            var inc = el("div", "rk-status rk-warn rk-status-live");
+            inc.appendChild(el("b", null, "This bundle is incomplete."));
+            inc.appendChild(el("span", null,
+                " The machine that built it could not reach every source, so findings "
+                + "may be missing enrichment or whole ecosystems: "
+                + feed.warnings.join("; ")
+                + ". Rebuild it on a host that can reach those sources."));
+            ui.feedBody.appendChild(inc);
+        }
+
+        var dl = el("dl", "rk-facts");
+        [["Bundle", feed.bundle_version || feed.bundle_id],
+         ["Bundle id", feed.bundle_id],
+         ["Imported by", feed.imported_by || "unknown"],
+         ["Advisories", (feed.advisory_count || 0).toLocaleString()],
+         ["Affected ranges", (feed.range_count || 0).toLocaleString()],
+         ["Vendor \u201cnot affected\u201d", (feed.notaffected_count || 0).toLocaleString()],
+         ["Support lifecycles", (feed.lifecycle_count || 0).toLocaleString()],
+         ["CWE \u2192 ATT&CK mappings", (feed.attack_count || 0).toLocaleString()],
+         ["\u2026with a tactic", (feed.attack_with_tactics || 0).toLocaleString()]
+        ].forEach(function (pair) {
+            dl.appendChild(el("dt", null, pair[0]));
+            dl.appendChild(el("dd", null, pair[1]));
+        });
+        ui.feedBody.appendChild(dl);
+
+        if ((feed.attack_count || 0) > 0 && !(feed.attack_with_tactics || 0)) {
+            var noTac = el("div", "rk-status rk-warn rk-status-live");
+            noTac.appendChild(el("b", null,
+                "This bundle has no ATT&CK tactic mapping."));
+            noTac.appendChild(el("span", null,
+                "The " + (feed.attack_count || 0).toLocaleString() + " CWE-to-technique " +
+                "mappings are here, so the technique panels work, but nothing says which " +
+                "tactic each technique belongs to - so the ATT&CK matrix on the MITRE " +
+                "page is blank. That is a gap in the bundle, not an absence of exposure. " +
+                "It happens when the build host could not reach the ATT&CK STIX data; " +
+                "rebuild the bundle on a host that can and import it again."));
+            ui.feedBody.appendChild(noTac);
+        }
+
+        if (feed.sources && feed.sources.length) {
+            ui.feedBody.appendChild(el("h4", null, "Sources in this bundle"));
+            var tbl = el("table", "rk-table");
+            var thead = el("tr");
+            ["Source", "Records", "Fetched", "Licence"].forEach(function (h) {
+                thead.appendChild(el("th", null, h));
+            });
+            tbl.appendChild(thead);
+            feed.sources.forEach(function (s) {
+                var tr = el("tr");
+                tr.appendChild(el("td", null, s.name));
+                tr.appendChild(el("td", "rk-num", (s.records || 0).toLocaleString()));
+                tr.appendChild(el("td", null, humanAge(s.fetched_at)));
+                tr.appendChild(el("td", "rk-licence", s.licence || ""));
+                tbl.appendChild(tr);
+            });
+            ui.feedBody.appendChild(tbl);
+        }
+    }
+
+    // ---- index names -------------------------------------------------------
+
+    function buildIndexCard(state) {
         var idx = el("div", "rk-card");
         idx.appendChild(el("h3", null, "Index names"));
         idx.appendChild(el("p", "rk-dim",
@@ -253,39 +339,65 @@
 
         var idxInputs = {};
         var idxTbl = el("table", "rk-table");
-        (state.indexes || []).forEach(function (row) {
+
+        function addRow(row) {
             var tr = el("tr");
-            var lab = el("td");
-            lab.appendChild(el("div", null, row.description));
-            if (row.value !== row.default) {
-                lab.appendChild(el("div", "rk-dim", "ships as " + row.default));
-            }
-            tr.appendChild(lab);
+            var labTd = el("td");
+            var inputId = "rk-idx-" + row.macro;
+            var lab = el("label", "rk-field-label", row.description);
+            lab.htmlFor = inputId;
+            lab.setAttribute("for", inputId);
+            labTd.appendChild(lab);
+            var defNote = el("div", "rk-dim");
+            defNote.textContent = row.value !== row.default ? ("ships as " + row.default) : "";
+            defNote.hidden = row.value === row.default;
+            labTd.appendChild(defNote);
+            tr.appendChild(labTd);
+
             var td = el("td");
             var input = el("input", "rk-input");
+            input.id = inputId;
             input.type = "text";
             input.value = row.value;
             input.spellcheck = false;
-            idxInputs[row.macro] = input;
+            input.dataset.dirty = "";
+            input.dataset.serverValue = row.value;
+            input.addEventListener("input", function () {
+                input.dataset.dirty = (input.value !== input.dataset.serverValue) ? "1" : "";
+            });
+            idxInputs[row.macro] = { input: input, defNote: defNote, def: row.default };
             td.appendChild(input);
             tr.appendChild(td);
             idxTbl.appendChild(tr);
-        });
+        }
+
+        (state.indexes || []).forEach(addRow);
         idx.appendChild(idxTbl);
 
-        var idxMsg = el("div", "rk-status");
+        var idxMsg = el("div", "rk-status rk-status-live");
+        idxMsg.setAttribute("role", "status");
+        idxMsg.setAttribute("aria-live", "polite");
         idxMsg.style.display = "none";
         var idxBtn = el("button", "rk-btn", "Save index names");
         idxBtn.type = "button";
         idxBtn.addEventListener("click", function () {
             var body = {};
-            Object.keys(idxInputs).forEach(function (k) { body[k] = idxInputs[k].value; });
+            Object.keys(idxInputs).forEach(function (k) { body[k] = idxInputs[k].input.value; });
             idxBtn.disabled = true;
             idxMsg.style.display = "";
-            idxMsg.className = "rk-status";
+            idxMsg.className = "rk-status rk-status-live";
             idxMsg.textContent = "Saving\u2026";
             request("POST", { action: "set_indexes", indexes: body }).then(function (r) {
-                idxMsg.className = "rk-status rk-warn";
+                Object.keys(idxInputs).forEach(function (k) {
+                    var entry = idxInputs[k];
+                    entry.input.dataset.serverValue = entry.input.value;
+                    entry.input.dataset.dirty = "";
+                    entry.defNote.textContent = entry.input.value !== entry.def
+                        ? ("ships as " + entry.def) : "";
+                    entry.defNote.hidden = entry.input.value === entry.def;
+                });
+                idxMsg.className = "rk-status rk-status-live " +
+                    (r.changed && r.changed.length ? "rk-warn" : "rk-good");
                 idxMsg.textContent = "";
                 idxMsg.appendChild(el("b", null,
                     r.changed && r.changed.length
@@ -297,109 +409,157 @@
                 });
                 idxBtn.disabled = false;
             }).catch(function (err) {
-                idxMsg.className = "rk-status rk-bad";
-                idxMsg.textContent = String(err.message || err);
+                idxMsg.className = "rk-status rk-bad rk-status-live";
+                idxMsg.textContent = "";
+                idxMsg.appendChild(el("b", null, "Not saved."));
+                idxMsg.appendChild(el("span", null, String((err && err.message) || err)));
                 idxBtn.disabled = false;
             });
         });
         idx.appendChild(idxBtn);
         idx.appendChild(idxMsg);
-        root.appendChild(idx);
 
-        // ---- staged bundles ---------------------------------------------
-        var staged = el("div", "rk-card");
-        staged.appendChild(el("h3", null, "Staged bundles"));
-        var dir = el("p", "rk-dim");
-        dir.appendChild(document.createTextNode("Copy bundles to "));
-        dir.appendChild(el("code", null, state.incoming_dir));
-        dir.appendChild(document.createTextNode(" on this search head, or upload one below."));
-        staged.appendChild(dir);
-
-        // While an import (or a fetch) runs, the bundle it is loading must
-        // not offer an Import button: the list redraws every few seconds, and
-        // a fresh button on the very file being imported read as "nothing
-        // started". No other bundle may start one either, the worker runs one
-        // at a time.
-        var busy = ["queued", "importing", "cleaning", "fetching"].indexOf(st.state) >= 0;
-        if (!state.incoming || !state.incoming.length) {
-            staged.appendChild(el("p", "rk-dim", "Nothing staged."));
-        } else {
-            state.incoming.forEach(function (item) {
-                var row = el("div", "rk-staged");
-                var info = el("div", "rk-staged-info");
-                info.appendChild(el("div", "rk-staged-name", item.filename));
-                if (item.error) {
-                    info.appendChild(el("div", "rk-bad-text", "Unreadable: " + item.error));
-                } else if (item.manifest) {
-                    var m = item.manifest;
-                    var counts = m.counts || {};
-                    info.appendChild(el("div", "rk-dim",
-                        humanBytes(item.size_bytes) + " · " +
-                        (counts.advisories || 0).toLocaleString() + " advisories · " +
-                        (counts.ranges || 0).toLocaleString() + " ranges · built " +
-                        humanAge(m.created_at)));
-                    info.appendChild(el("div", "rk-dim",
-                        "sources: " + (m.sources || []).join(", ")));
-                }
-                row.appendChild(info);
-
-                var actions = el("div", "rk-staged-actions");
-                var mine = busy && st.filename === item.filename;
-                if (mine) {
-                    actions.appendChild(el("span", "rk-dim",
-                        st.state === "cleaning" ? "Imported - removing the previous feed, see above"
-                            : "Importing - see progress above"));
-                } else if (!item.error) {
-                    var imp = el("button", "rk-btn rk-btn-primary", "Import");
-                    if (busy) {
-                        imp.disabled = true;
-                        imp.title = "Another import is running; this one can start when it finishes.";
+        return {
+            card: idx,
+            sync: function (rows) {
+                (rows || []).forEach(function (row) {
+                    var entry = idxInputs[row.macro];
+                    if (!entry) {
+                        addRow(row);
+                        return;
                     }
-                    imp.addEventListener("click", function () {
-                        if (!window.confirm(
-                            "Import " + item.filename + "?\n\n" +
-                            "This replaces the active feed. Searches keep using the current " +
-                            "feed until the import completes, and the import continues even " +
-                            "if you close this page.")) return;
-                        actions.textContent = "";
-                        actions.appendChild(el("span", "rk-dim", "Starting…"));
-                        request("POST", { action: "import", filename: item.filename })
-                            .then(function () { poll(); })
-                            .catch(function (e) { fail(e, actions); });
-                    });
-                    actions.appendChild(imp);
-                }
-                var del = el("button", "rk-btn", "Delete");
-                if (mine) {
-                    del.disabled = true;
-                    del.title = "This bundle is being imported.";
-                }
-                del.addEventListener("click", function () {
-                    if (!window.confirm("Delete the staged file " + item.filename + "?")) return;
-                    request("POST", { action: "delete", filename: item.filename })
-                        .then(load)
-                        .catch(function (e) { fail(e, actions); });
+                    entry.input.dataset.serverValue = row.value;
+                    // Never overwrite an input the operator has edited or is focused in.
+                    if (entry.input.dataset.dirty !== "1" && document.activeElement !== entry.input) {
+                        entry.input.value = row.value;
+                    }
+                    entry.defNote.textContent = row.value !== row.default
+                        ? ("ships as " + row.default) : "";
+                    entry.defNote.hidden = row.value === row.default;
                 });
-                actions.appendChild(del);
-                row.appendChild(actions);
-                staged.appendChild(row);
-            });
+            }
+        };
+    }
+
+    // ---- staged bundles list -----------------------------------------------
+
+    function updateStagedList(state) {
+        var st = state.status || {};
+        var busy = isBusyState(st);
+        var incoming = state.incoming || [];
+        var key = JSON.stringify({
+            busy: busy,
+            state: st.state || "",
+            filename: st.filename || "",
+            incoming: incoming
+        });
+        if (key === lastStagedKey) { return; }
+        lastStagedKey = key;
+
+        ui.stagedList.textContent = "";
+        if (!incoming.length) {
+            ui.stagedList.appendChild(el("p", "rk-dim", "Nothing staged."));
+            return;
         }
 
-        // ---- upload -------------------------------------------------------
-        staged.appendChild(el("h4", null, "Upload a bundle"));
+        incoming.forEach(function (item) {
+            var row = el("div", "rk-staged");
+            var info = el("div", "rk-staged-info");
+            info.appendChild(el("div", "rk-staged-name", item.filename));
+            if (item.error) {
+                info.appendChild(el("div", "rk-bad-text", "Unreadable: " + item.error));
+            } else if (item.manifest) {
+                var m = item.manifest;
+                var counts = m.counts || {};
+                info.appendChild(el("div", "rk-dim",
+                    humanBytes(item.size_bytes) + " \u00b7 " +
+                    (counts.advisories || 0).toLocaleString() + " advisories \u00b7 " +
+                    (counts.ranges || 0).toLocaleString() + " ranges \u00b7 built " +
+                    humanAge(m.created_at)));
+                info.appendChild(el("div", "rk-dim",
+                    "sources: " + (m.sources || []).join(", ")));
+            }
+            row.appendChild(info);
+
+            var actions = el("div", "rk-staged-actions");
+            var mine = busy && st.filename === item.filename;
+            if (mine) {
+                actions.appendChild(el("span", "rk-dim",
+                    st.state === "cleaning" ? "Imported - removing the previous feed, see above"
+                        : "Importing - see progress above"));
+            } else if (!item.error) {
+                var imp = el("button", "rk-btn rk-btn-primary", "Import");
+                imp.type = "button";
+                if (busy) {
+                    imp.disabled = true;
+                    imp.title = "Another import is running; this one can start when it finishes.";
+                }
+                imp.addEventListener("click", function () {
+                    if (!window.confirm(
+                        "Import " + item.filename + "?\n\n" +
+                        "This replaces the active feed. Searches keep using the current " +
+                        "feed until the import completes, and the import continues even " +
+                        "if you close this page.")) return;
+                    actions.textContent = "";
+                    actions.appendChild(el("span", "rk-dim", "Starting\u2026"));
+                    request("POST", { action: "import", filename: item.filename })
+                        .then(function () { poll(); })
+                        .catch(function (e) { fail(e, actions); });
+                });
+                actions.appendChild(imp);
+            }
+            var del = el("button", "rk-btn", "Delete");
+            del.type = "button";
+            if (mine) {
+                del.disabled = true;
+                del.title = "This bundle is being imported.";
+            }
+            del.addEventListener("click", function () {
+                if (!window.confirm("Delete the staged file " + item.filename + "?")) return;
+                del.disabled = true;
+                request("POST", { action: "delete", filename: item.filename })
+                    .then(load)
+                    .catch(function (e) { fail(e, actions); });
+            });
+            actions.appendChild(del);
+            row.appendChild(actions);
+            ui.stagedList.appendChild(row);
+        });
+    }
+
+    // ---- bundle upload (built once; file selection survives polls) ---------
+
+    function buildUploadSection() {
+        var wrap = el("div", "rk-upload-wrap");
+        wrap.appendChild(el("h4", null, "Upload a bundle"));
         var up = el("div", "rk-upload");
+        var fileLabel = el("label", "rk-sr-only", "Vulnerability feed bundle file (.tar.gz)");
+        fileLabel.htmlFor = "rk-admin-upload-file";
+        fileLabel.setAttribute("for", "rk-admin-upload-file");
         var file = el("input");
+        file.id = "rk-admin-upload-file";
         file.type = "file";
         file.accept = ".gz,.tar.gz";
+        up.appendChild(fileLabel);
         up.appendChild(file);
         var btn = el("button", "rk-btn rk-btn-primary", "Upload and import");
+        btn.type = "button";
         var msg = el("div", "rk-dim");
-        // Sent in slices rather than whole. The endpoint holds each request
-        // body in memory, so this bounds the request instead of the bundle:
-        // a 200 MB feed costs no more memory than a 20 MB one, and there is no
-        // size at which the operator is told to go and find a shell instead.
+        msg.setAttribute("role", "status");
+        msg.setAttribute("aria-live", "polite");
+
         var CHUNK = 8 * 1024 * 1024;
+        var uploading = false;
+        var serverBusy = false;
+
+        function syncUploadButton() {
+            btn.disabled = uploading || serverBusy;
+            if (serverBusy && !uploading) {
+                btn.title = "Another import is running; wait for it to finish before uploading and importing.";
+            } else {
+                btn.title = "";
+            }
+        }
 
         function readSlice(blob) {
             return new Promise(function (resolve, reject) {
@@ -430,35 +590,43 @@
                 // to travel back up rather than be discarded.
                 if (last) return res;
                 msg.textContent = "Uploading " + humanBytes(end) + " of " +
-                    humanBytes(f.size) + " …";
+                    humanBytes(f.size) + " \u2026";
                 return sendFrom(f, end);
             });
         }
 
         btn.addEventListener("click", function () {
             var f = file.files && file.files[0];
-            if (!f) { msg.textContent = "Choose a file first."; return; }
-            btn.disabled = true;
-            msg.textContent = "Uploading " + humanBytes(f.size) + " …";
+            if (!f) { msg.textContent = "Choose a file first."; file.focus(); return; }
+            uploading = true;
+            syncUploadButton();
+            msg.textContent = "Uploading " + humanBytes(f.size) + " \u2026";
             sendFrom(f, 0)
                 .then(function (r) {
+                    uploading = false;
                     msg.textContent = (r && r.message) ? r.message
                         : "Uploaded. Import queued.";
-                    btn.disabled = false;
+                    syncUploadButton();
                     load();
                 })
                 .catch(function (e) {
+                    uploading = false;
                     msg.textContent = "Upload failed: " + e.message;
-                    btn.disabled = false;
+                    syncUploadButton();
                 });
         });
-        up.appendChild(btn);
-        staged.appendChild(up);
-        staged.appendChild(msg);
-        root.appendChild(staged);
 
-        root.appendChild(buildScriptsCard());
-        root.appendChild(onlineCard(state));
+        up.appendChild(btn);
+        wrap.appendChild(up);
+        wrap.appendChild(msg);
+
+        return {
+            wrap: wrap,
+            setBusy: function (busy) {
+                serverBusy = !!busy;
+                syncUploadButton();
+            }
+        };
     }
 
     // ---- build scripts --------------------------------------------------
@@ -472,17 +640,9 @@
             + "platform, then bring the resulting .tar.gz back here and upload it above. "
             + "Python 3.8 or later is the only requirement, and there is nothing to install."));
 
-        // Deliberately a single self-contained download. The page used to offer
-        // build-feed.sh and build-feed.ps1 on their own, and both failed on
-        // first run with "riskability-feed not found": they are wrappers around
-        // a builder that nobody installing from Splunkbase had any way to get.
         var row = el("div", "rk-scripts");
         var box = el("div", "rk-script");
         var a = el("a", "rk-btn rk-btn-primary", "Download riskability-feedbuilder.zip");
-        // Splunk serves /static/app/... with long-lived cache headers, so a
-        // browser that fetched this path once will keep returning the same
-        // bytes after the app is upgraded. Downloading a builder that predates
-        // your app is silently wrong, so defeat the cache on every click.
         a.href = staticUrl("scripts/riskability-feedbuilder.zip")
                  + "?v=" + Date.now();
         a.setAttribute("download", "riskability-feedbuilder.zip");
@@ -492,10 +652,6 @@
         row.appendChild(box);
         card.appendChild(row);
 
-        // Spelled out rather than summarised. The wrappers take a profile, but
-        // the two platforms spell it differently -- a positional flag on the
-        // shell script, a named parameter in PowerShell -- and a reader who
-        // guesses gets an unhelpful error rather than a hint.
         card.appendChild(el("h4", null, "Choosing what goes in the bundle"));
 
         var tbl = el("table", "rk-table");
@@ -516,12 +672,12 @@
           "./build-feed.sh --everything",
           ".\\build-feed.ps1 -FeedProfile Everything",
           "Every distribution and ecosystem, and all NVD years. Much larger and much slower"]
-        ].forEach(function (row) {
+        ].forEach(function (rowData) {
             var tr = el("tr");
-            tr.appendChild(el("td", null, row[0]));
-            tr.appendChild(el("td", "rk-mono", row[1]));
-            tr.appendChild(el("td", "rk-mono", row[2]));
-            tr.appendChild(el("td", "rk-dim", row[3]));
+            tr.appendChild(el("td", null, rowData[0]));
+            tr.appendChild(el("td", "rk-mono", rowData[1]));
+            tr.appendChild(el("td", "rk-mono", rowData[2]));
+            tr.appendChild(el("td", "rk-dim", rowData[3]));
             tbl.appendChild(tr);
         });
         card.appendChild(tbl);
@@ -549,7 +705,7 @@
         opts.appendChild(ul);
         card.appendChild(opts);
 
-        var note = el("div", "rk-status rk-warn");
+        var note = el("div", "rk-status rk-warn rk-help-note");
         note.style.marginTop = "10px";
         note.appendChild(el("b", null, "Windows estates need the Windows profile."));
         note.appendChild(el("span", null,
@@ -563,70 +719,8 @@
         return card;
     }
 
-    // ---- online fetch ---------------------------------------------------
+    // ---- online fetch (explicit click only; never auto-probes on load) ----
 
-    var onlineState = null;
-
-    function onlineCard(state) {
-        var card = el("div", "rk-card");
-        card.appendChild(el("h3", null, "Fetch directly (needs internet access)"));
-        card.appendChild(el("p", "rk-dim",
-            "Riskability never reaches the network on its own. If this search head does have "
-            + "outbound access, it can download and import a feed in one step instead of you "
-            + "carrying a file. Nothing here is scheduled and nothing runs at install time."));
-
-        var st = state.status || {};
-        if (st.state === "fetching") {
-            var prog = el("div", "rk-status rk-warn");
-            prog.appendChild(el("b", null, "Fetching feeds\u2026"));
-            prog.appendChild(el("span", null, " " + (st.message || "")));
-            prog.appendChild(el("div", "rk-dim",
-                "The current feed stays live until the download completes and imports."));
-            card.appendChild(prog);
-            return card;
-        }
-
-        var checkRow = el("div", "rk-upload");
-        var checkBtn = el("button", "rk-btn", "Check connectivity");
-        var checkMsg = el("div", "rk-dim", "");
-        checkBtn.addEventListener("click", function () {
-            checkMsg.textContent = "Checking\u2026";
-            request("POST", { action: "online_check" }).then(function (r) {
-                onlineState = r;
-                checkMsg.textContent = "";
-                renderReachability(card, r, checkMsg);
-            }).catch(function (e) { checkMsg.textContent = "Check failed: " + e.message; });
-        });
-        checkRow.appendChild(checkBtn);
-        card.appendChild(checkRow);
-        card.appendChild(checkMsg);
-
-        if (onlineState) {
-            renderReachability(card, onlineState, checkMsg);
-        } else {
-            // Check once automatically on first load. Hiding the whole panel
-            // behind a button meant an operator could not tell whether the
-            // online path was even available without guessing that the button
-            // did something -- and on an air-gapped search head the honest
-            // answer ("nothing is reachable, build a bundle elsewhere") is the
-            // one worth showing without being asked.
-            checkMsg.textContent = "Checking which sources this search head can reach\u2026";
-            request("POST", { action: "online_check" }).then(function (r) {
-                onlineState = r;
-                checkMsg.textContent = "";
-                renderReachability(card, r, checkMsg);
-            }).catch(function (e) {
-                checkMsg.textContent = "Could not check connectivity: " + e.message;
-            });
-        }
-        return card;
-    }
-
-    /* Sources that can be fetched by hand and handed to the builder. CISA in
-     * particular refuses whole datacentre ranges, so a perfectly connected
-     * build host can still never retrieve KEV -- and KEV is the strongest
-     * prioritisation signal available offline, so being stuck on it matters
-     * more than being stuck on anything else here. */
     var REMEDY = {
         kev: {
             text: "download known_exploited_vulnerabilities.json from cisa.gov " +
@@ -648,9 +742,91 @@
         },
     };
 
-    function renderReachability(card, r, anchor) {
-        var old = card.querySelector(".rk-reach");
-        if (old) old.remove();
+    function buildOnlineCard() {
+        var card = el("div", "rk-card");
+        card.appendChild(el("h3", null, "Fetch directly (needs internet access)"));
+        card.appendChild(el("p", "rk-dim",
+            "Riskability never reaches the network on its own. If this search head does have "
+            + "outbound access, it can download and import a feed in one step instead of you "
+            + "carrying a file. Nothing here is scheduled and nothing runs at install time."));
+
+        var fetchProgress = el("div", "rk-online-progress");
+        fetchProgress.setAttribute("role", "status");
+        fetchProgress.setAttribute("aria-live", "polite");
+        card.appendChild(fetchProgress);
+
+        var controlsWrap = el("div", "rk-online-controls");
+        var checkRow = el("div", "rk-upload");
+        var checkBtn = el("button", "rk-btn", "Check connectivity");
+        checkBtn.type = "button";
+        var checkMsg = el("div", "rk-dim",
+            "Not checked. Press Check connectivity to test whether this search head can reach " +
+            "upstream feed hosts. No outbound request is made until you click it.");
+        checkMsg.setAttribute("role", "status");
+        checkMsg.setAttribute("aria-live", "polite");
+
+        var reachHost = el("div", "rk-reach-host");
+        var goBtnRef = null;
+        var serverBusy = false;
+
+        function syncOnlineBusy() {
+            if (goBtnRef) {
+                goBtnRef.disabled = serverBusy;
+                goBtnRef.title = serverBusy
+                    ? "Another import or fetch is running; wait for it to finish."
+                    : "";
+            }
+        }
+
+        checkBtn.addEventListener("click", function () {
+            checkBtn.disabled = true;
+            checkMsg.textContent = "Checking which sources this search head can reach\u2026";
+            request("POST", { action: "online_check" }).then(function (r) {
+                checkBtn.disabled = false;
+                onlineState = r;
+                onlineCheckedAt = new Date();
+                checkMsg.textContent = "Last checked: " + formatClock(onlineCheckedAt);
+                goBtnRef = renderReachability(reachHost, r);
+                syncOnlineBusy();
+            }).catch(function (e) {
+                checkBtn.disabled = false;
+                checkMsg.textContent = "Check failed (" + formatClock(new Date()) + "): " + e.message;
+            });
+        });
+
+        checkRow.appendChild(checkBtn);
+        controlsWrap.appendChild(checkRow);
+        controlsWrap.appendChild(checkMsg);
+        controlsWrap.appendChild(reachHost);
+        card.appendChild(controlsWrap);
+
+        if (onlineState) {
+            if (onlineCheckedAt) {
+                checkMsg.textContent = "Last checked: " + formatClock(onlineCheckedAt);
+            }
+            goBtnRef = renderReachability(reachHost, onlineState);
+        }
+
+        return {
+            card: card,
+            syncStatus: function (st) {
+                serverBusy = isBusyState(st);
+                fetchProgress.textContent = "";
+                if (st && st.state === "fetching") {
+                    var prog = el("div", "rk-status rk-warn rk-status-live");
+                    prog.appendChild(el("b", null, "Fetching feeds\u2026"));
+                    prog.appendChild(el("span", null, " " + (st.message || "")));
+                    prog.appendChild(el("div", "rk-dim",
+                        "The current feed stays live until the download completes and imports."));
+                    fetchProgress.appendChild(prog);
+                }
+                syncOnlineBusy();
+            }
+        };
+    }
+
+    function renderReachability(container, r) {
+        container.textContent = "";
         var wrap = el("div", "rk-reach");
 
         var tbl = el("table", "rk-table");
@@ -660,26 +836,18 @@
         var any = false;
         Object.keys(r.reachable || {}).forEach(function (k) {
             var res = r.reachable[k] || {};
-            // Older builds returned a bare boolean here.
             var ok = (typeof res === "object") ? !!res.ok : !!res;
             var detail = (typeof res === "object") ? (res.detail || "") : "";
             if (ok) any = true;
             var tr = el("tr");
             tr.appendChild(el("td", null, k));
             tr.appendChild(el("td", ok ? "rk-good-text" : "rk-bad-text", ok ? "yes" : "no"));
-            // The reason matters: a firewall rule is fixable here, a CDN
-            // blocking this IP range is not. And where the answer is "fetch it
-            // by hand", say so -- a diagnosis with no remedy just tells
-            // somebody they are stuck.
             var cell = el("td", "rk-dim");
             if (!ok) {
                 cell.appendChild(document.createTextNode(detail));
                 var fix = REMEDY[k];
                 if (fix) {
                     var note = el("div", "rk-remedy");
-                    // Both wrapper spellings, because naming only the option
-                    // sent people to the wrong place: PowerShell reads a bare
-                    // --kev-file as the profile argument and refuses it.
                     note.appendChild(el("b", null, "Workaround: "));
                     note.appendChild(document.createTextNode(fix.text + "pass it to the builder: "));
                     note.appendChild(el("code", null, "./build-feed.sh " + fix.flag));
@@ -702,14 +870,14 @@
             "Allow outbound HTTPS to: " + (r.hosts || []).join(", ")));
 
         if (!any) {
-            var none = el("div", "rk-status rk-bad");
+            var none = el("div", "rk-status rk-bad rk-status-live");
             none.appendChild(el("b", null, "No upstream source is reachable."));
             none.appendChild(el("span", null,
                 " This search head is offline, which is the expected case. Build a bundle "
                 + "elsewhere with one of the scripts above and import it."));
             wrap.appendChild(none);
-            card.appendChild(wrap);
-            return;
+            container.appendChild(wrap);
+            return null;
         }
 
         wrap.appendChild(el("h4", null, "What to fetch"));
@@ -740,9 +908,6 @@
         mitreLab.appendChild(document.createTextNode(" MITRE ATT&CK mapping"));
         extras.appendChild(mitreLab);
 
-        // On by default and cheap: about 20 rows a month, a megabyte for two
-        // years. It is the only Windows assessment in the app that compares
-        // numbers rather than inferring from a display name.
         var winCb = el("input"); winCb.type = "checkbox"; winCb.checked = true;
         var winLab = el("label", "rk-pick");
         winLab.appendChild(winCb);
@@ -756,8 +921,6 @@
         overlayLab.appendChild(document.createTextNode(" KEV and EPSS"));
         extras.appendChild(overlayLab);
 
-        // One request and a couple of megabytes, and it answers a question no
-        // advisory does, so it is on by default like KEV and EPSS.
         var eolCb = el("input"); eolCb.type = "checkbox"; eolCb.checked = true;
         var eolLab = el("label", "rk-pick");
         eolLab.appendChild(eolCb);
@@ -765,9 +928,6 @@
             " Support lifecycles, for end of support (small)"));
         extras.appendChild(eolLab);
 
-        // Off by default, unlike every other source here. It is about 600 MB to
-        // download and roughly 120 MB in the feed, which is a decision worth
-        // making deliberately rather than inheriting from a ticked box.
         var cveCb = el("input"); cveCb.type = "checkbox"; cveCb.checked = false;
         var cveLab = el("label", "rk-pick");
         cveLab.appendChild(cveCb);
@@ -776,13 +936,6 @@
         extras.appendChild(cveLab);
         wrap.appendChild(extras);
 
-        // A source this host cannot reach can be supplied as a file instead,
-        // and the direct fetch then uses it for that one source and downloads
-        // the rest as normal. Before this, the only advice for a blocked
-        // source was to rebuild the whole bundle offline, which meant
-        // downloading everything again over one file that CISA would not
-        // serve. An import replaces the feed rather than merging into it, so
-        // a KEV only bundle was never an option either.
         var staged = {};
         var SUPPLY = [
             ["kev_file", "CISA KEV", "known_exploited_vulnerabilities.json"],
@@ -798,18 +951,27 @@
             + "usual, so one blocked source does not cost you the whole bundle. "
             + "This supplements a fetch; it is not an import on its own, because a "
             + "bundle replaces the feed rather than merging into it."));
+
+        var pickLabel = el("label", "rk-sr-only", "Blocked upstream source");
+        pickLabel.htmlFor = "rk-supply-kind";
+        pickLabel.setAttribute("for", "rk-supply-kind");
         var pick = el("select", "rk-select");
+        pick.id = "rk-supply-kind";
         SUPPLY.forEach(function (o) {
             var opt = el("option", null, o[1] + "  (" + o[2] + ")");
             opt.value = o[0];
             pick.appendChild(opt);
         });
-        var file = el("input"); file.type = "file";
+        var fileLabel = el("label", "rk-sr-only", "Source file to upload");
+        fileLabel.htmlFor = "rk-supply-file";
+        fileLabel.setAttribute("for", "rk-supply-file");
+        var file = el("input");
+        file.id = "rk-supply-file";
+        file.type = "file";
         var supplyMsg = el("div", "rk-dim", "");
-        // Its own small uploader rather than the bundle one, which imports on
-        // the chunk that completes it. A source file must land in the incoming
-        // directory and stop there: it is an ingredient for the next fetch, not
-        // a bundle to import.
+        supplyMsg.setAttribute("role", "status");
+        supplyMsg.setAttribute("aria-live", "polite");
+
         function sendSource(f, offset) {
             var CH = 8 * 1024 * 1024;
             var end = Math.min(offset + CH, f.size);
@@ -847,14 +1009,19 @@
             });
         });
         var supplyRow = el("div", "rk-upload");
+        supplyRow.appendChild(pickLabel);
         supplyRow.appendChild(pick);
+        supplyRow.appendChild(fileLabel);
         supplyRow.appendChild(file);
         supplyWrap.appendChild(supplyRow);
         supplyWrap.appendChild(supplyMsg);
         wrap.appendChild(supplyWrap);
 
         var go = el("button", "rk-btn rk-btn-primary", "Fetch and import now");
+        go.type = "button";
         var goMsg = el("div", "rk-dim", "");
+        goMsg.setAttribute("role", "status");
+        goMsg.setAttribute("aria-live", "polite");
         go.addEventListener("click", function () {
             var ecosystems = Object.keys(chosen).filter(function (k) { return chosen[k].checked; });
             if (!window.confirm(
@@ -863,6 +1030,7 @@
                 + "several minutes, and with the CVE Program catalogue considerably longer: "
                 + "that source alone is about 600 MB. The current feed stays live until it "
                 + "finishes.")) return;
+            go.disabled = true;
             goMsg.textContent = "Starting\u2026";
             request("POST", {
                 action: "fetch",
@@ -878,16 +1046,38 @@
                 epss_file: staged.epss_file || "",
                 lifecycle_file: staged.lifecycle_file || "",
                 cve_list_file: staged.cve_list_file || ""
-            }).then(function () { poll(); })
-              .catch(function (e) { goMsg.textContent = "Failed: " + e.message; });
+            }).then(function () {
+                goMsg.textContent = "Fetch started. Progress appears above.";
+                poll();
+            }).catch(function (e) {
+                go.disabled = false;
+                goMsg.textContent = "Failed: " + e.message;
+            });
         });
         wrap.appendChild(go);
         wrap.appendChild(goMsg);
-        card.appendChild(wrap);
+        container.appendChild(wrap);
+        return go;
+    }
+
+    function render(state) {
+        if (!ui) {
+            buildSkeleton(state);
+        } else {
+            ui.pollErr.textContent = "";
+            ui.idx.sync(state.indexes);
+            ui.dirCode.textContent = state.incoming_dir || "";
+        }
+        updateFeedCard(state);
+        updateStagedList(state);
+        ui.upload.setBusy(isBusyState(state.status));
+        ui.online.syncStatus(state.status);
     }
 
     function fail(err, container) {
-        var box = el("div", "rk-status rk-bad");
+        var box = el("div", "rk-status rk-bad rk-status-live");
+        box.setAttribute("role", "status");
+        box.setAttribute("aria-live", "polite");
         box.appendChild(el("b", null, "Failed. "));
         box.appendChild(el("span", null, err.message));
         if (container) { container.textContent = ""; container.appendChild(box); }
@@ -905,11 +1095,25 @@
     function load() {
         request("GET").then(function (state) {
             render(state);
-            var st = state.status && state.status.state;
-            if (["queued", "importing", "cleaning", "fetching"].indexOf(st) >= 0) poll();
+            if (isBusyState(state.status)) poll();
         }).catch(function (err) {
+            if (ui) {
+                // Keep the mounted form and any unsaved edits intact when a
+                // background poll fails.
+                ui.pollErr.textContent = "";
+                var banner = el("div", "rk-status rk-bad rk-status-live");
+                banner.appendChild(el("b", null, "Could not refresh feed state. "));
+                banner.appendChild(el("span", null, err.message));
+                var retry = el("button", "rk-btn", "Retry now");
+                retry.type = "button";
+                retry.style.marginTop = "8px";
+                retry.addEventListener("click", load);
+                banner.appendChild(retry);
+                ui.pollErr.appendChild(banner);
+                return;
+            }
             root.textContent = "";
-            var box = el("div", "rk-status rk-bad");
+            var box = el("div", "rk-status rk-bad rk-status-live");
             box.appendChild(el("b", null, "Could not read feed state. "));
             box.appendChild(el("span", null, err.message));
             box.appendChild(el("div", "rk-dim",

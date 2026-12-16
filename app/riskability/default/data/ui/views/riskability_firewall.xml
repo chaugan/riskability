@@ -5,8 +5,8 @@
   <row>
     <panel>
       <html>
-        <div class="rk-status rk-warn" style="margin:0 0 4px;">
-          <b>Nothing here changes a priority. It decides what the app is allowed to say about the network.</b>
+        <div class="rk-status rk-warn rk-help-note" style="margin:0 0 8px;">
+          <b>Firewall evidence can affect priority when an escalation rule uses confirmed traffic.</b>
           <span>With no index named, every Network evidence row reads <i>unknown</i>,
           which is the correct answer for a site that has not connected its firewall
           logs. Naming one lets the pipeline grade a port <i>confirmed observed</i>
@@ -14,10 +14,70 @@
           where a <i>constant</i> pressure entry point is declared, <i>not observed</i>
           when none did. Test the mapping before saving: a source that yields no edges
           produces a page of unknowns that reads as a fact about the network.</span>
-          <span>Saving writes one settings stanza and regenerates the five
-          <tt>riskability_fw_*</tt> macros from it through Splunk's configuration
-          service, so on a search head cluster every member reads the same source.
-          Edit the settings, not the macros.</span>
+          <span>Saving writes one settings stanza (<tt>riskability_firewall.conf</tt>) and
+          regenerates the <tt>riskability_fw_*</tt> macros from it through Splunk's
+          configuration service without editing saved searches. Edit the settings, not
+          the macros.</span>
+        </div>
+        <div class="rk-fw-notes rk-help-note">
+          <div class="rk-fw-notes-title">Collection options and cluster requirements</div>
+          <dl class="rk-fw-notes-list">
+            <dt>Snapshot budget</dt>
+            <dd><b>Snapshot</b> mode (default) preserves existing installations by running a
+            single search across the full <tt>lookback_days</tt> window on every scheduled run.
+            It needs no extra index, but search CPU, memory, and dispatch disk budget grow with
+            firewall volume and lookback length. At enterprise scale or 30&#8211;90 day windows,
+            switch to <b>Incremental</b> mode (ideally over an accelerated data model) to bound raw collection.
+            The hourly refresh still merges summaries across the entire window. Interactive <i>Test source</i> and
+            <i>Show top 100 edges</i> checks are always bounded to the last 24 hours with a row
+            and time cap (no 90-day fallback) to limit validation cost.</dd>
+
+            <dt>Search head cluster (SHC)</dt>
+            <dd>Settings and generated macros are saved via splunkd's conf API and replicated
+            automatically across all SHC members. In incremental mode, the captain schedules
+            collection on an eligible member. That member writes hourly summaries to
+            <tt>summary_index</tt> on the shared indexing tier, so every search head reads the
+            same accumulated graph. Deploy <tt>summary_index</tt> to all indexers (for example
+            through the indexer cluster manager bundle) before enabling incremental mode.</dd>
+
+            <dt>Manual backfill</dt>
+            <dd>Incremental mode checks for missing hourly summaries four times per hour.
+            Each run repairs up to 12 hours. The first collection can take several days.
+            No partial history replaces a complete snapshot. Open <a href="riskability_capacity">Firewall capacity</a>
+            to follow progress or identify a missing interval for manual backfill. During a configuration change the new window must finish
+            before evidence for that configuration becomes available.</dd>
+
+            <dt>Late events</dt>
+            <dd>Forwarder queues, syslog relays, or delayed ingestion can deliver firewall logs
+            after an hour closes. <tt>repair_hours</tt> (1&#8211;48, default 2) re-evaluates that
+            many recent completed hours on each scheduled run to fold late arrivals into their
+            hourly partitions. Events delayed longer than <tt>repair_hours</tt> will not be picked
+            up automatically and require manual backfill. Raising <tt>repair_hours</tt> improves
+            late-event coverage at the cost of extra per-run search work.</dd>
+
+            <dt>Accelerated coverage</dt>
+            <dd>Snapshot mode and interactive probes use <tt>tstats summariesonly=true</tt>.
+            Keep the accelerated range at least as wide as your lookback. Missing summaries can omit traffic.
+            Incremental mode uses acceleration with a raw fallback for the bounded capture or repair interval.
+            Firewall capacity compares event counts with the summaries-only result. A lagging model
+            can increase search cost.</dd>
+
+            <dt>Credentials</dt>
+            <dd>No external credentials, API keys, or stored passwords are used or saved by this
+            page. Interactive test and preview requests execute under the signed-in
+            administrator's Splunk session token, and scheduled collection reads
+            <tt>riskability_firewall.conf</tt> through local splunkd under the scheduled search
+            owner's session context. Never enter secrets or tokens into filter fields, which are
+            stored in replicated conf files.</dd>
+
+            <dt>Role</dt>
+            <dd>Accessing and saving this page requires the <tt>riskability_firewall_admin</tt>
+            capability (granted by default to <tt>admin</tt> and <tt>sc_admin</tt>). In addition,
+            the role of the administrator running test/preview&#8212;and the role owning the
+            scheduled collector&#8212;must have read permission on the firewall source index (or
+            accelerated data model) and, in incremental mode, permission to search and write
+            summary events into <tt>summary_index</tt>.</dd>
+          </dl>
         </div>
         <div id="riskability-firewall-admin"></div>
       </html>

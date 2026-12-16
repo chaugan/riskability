@@ -5,9 +5,28 @@
 
 #riskability-admin { margin-bottom: 24px; }
 
+/* Live operational status callouts (import progress, save confirmations,
+   AI on/off switch, firewall configuration state) must remain visible even
+   when the user hides explanatory panel notes. */
+body.rk-help-off .rk-status.rk-status-live {
+    display: block;
+}
+
+.rk-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
 .rk-card {
-    background: #23272e;
-    border: 1px solid #33383f;
+    background: var(--rk-surface);
+    border: 1px solid var(--rk-edge);
     border-radius: 4px;
     padding: 18px 20px;
     margin-bottom: 18px;
@@ -17,7 +36,7 @@
     margin: 0 0 12px;
     font-size: 16px;
     font-weight: 600;
-    color: #f2f4f5;
+    color: var(--rk-ink);
 }
 
 .rk-card h4 {
@@ -26,7 +45,7 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: .04em;
-    color: #9aa4ae;
+    color: var(--rk-muted);
 }
 
 /* .rk-status and its variants now live in application.css, which Splunk loads
@@ -40,8 +59,8 @@
     gap: 4px 20px;
     margin: 0 0 4px;
 }
-.rk-facts dt { color: #9aa4ae; }
-.rk-facts dd { margin: 0; color: #f2f4f5; font-variant-numeric: tabular-nums; }
+.rk-facts dt { color: var(--rk-muted); }
+.rk-facts dd { margin: 0; color: var(--rk-ink); font-variant-numeric: tabular-nums; }
 
 .rk-table { width: 100%; border-collapse: collapse; margin-top: 6px; }
 .rk-table th {
@@ -49,8 +68,8 @@
     font-size: 11px;
     text-transform: uppercase;
     letter-spacing: .04em;
-    color: #9aa4ae;
-    border-bottom: 1px solid #33383f;
+    color: var(--rk-muted);
+    border-bottom: 1px solid var(--rk-rule);
     padding: 6px 10px 6px 0;
     font-weight: 600;
 }
@@ -60,7 +79,7 @@
     vertical-align: top;
 }
 .rk-num { text-align: right; font-variant-numeric: tabular-nums; }
-.rk-licence { color: #9aa4ae; font-size: 12px; }
+.rk-licence { color: var(--rk-muted); font-size: 12px; }
 
 .rk-staged {
     display: flex;
@@ -71,7 +90,7 @@
     border-bottom: 1px solid #2a2e34;
 }
 .rk-staged-info { min-width: 0; }
-.rk-staged-name { font-weight: 600; color: #f2f4f5; word-break: break-all; }
+.rk-staged-name { font-weight: 600; color: var(--rk-ink); word-break: break-all; }
 .rk-staged-actions { display: flex; gap: 8px; flex-shrink: 0; }
 
 .rk-btn {
@@ -83,24 +102,36 @@
     cursor: pointer;
     font-size: 13px;
 }
-.rk-btn:hover { background: #3a4048; }
+.rk-btn:hover:not(:disabled) { background: #3a4048; }
 .rk-btn-primary { background: #1a7f5a; border-color: #1a7f5a; color: #fff; }
-.rk-btn-primary:hover { background: #22996d; }
+.rk-btn-primary:hover:not(:disabled) { background: #22996d; }
+.rk-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+.rk-btn:focus-visible,
+.rk-input:focus-visible,
+.rk-select:focus-visible,
+.rk-pick input:focus-visible {
+    outline: 2px solid var(--rk-link);
+    outline-offset: 2px;
+}
 
-.rk-upload { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
-.rk-upload input[type=file] { color: #9aa4ae; }
+.rk-upload { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.rk-upload input[type=file] { color: var(--rk-muted); }
+.rk-field-label { color: var(--rk-body); font-size: 13px; font-weight: 600; display: block; }
 
-.rk-dim { color: #9aa4ae; font-size: 12px; line-height: 1.5; }
-.rk-loading { color: #9aa4ae; padding: 12px 0; }
+.rk-dim { color: var(--rk-muted); font-size: 12px; line-height: 1.5; }
+.rk-loading { color: var(--rk-muted); padding: 12px 0; }
 
 .rk-help {
-    background: #1a1d21;
+    background: var(--rk-surface);
     border: 1px solid #2a2e34;
     border-radius: 4px;
     padding: 18px 20px;
     line-height: 1.6;
 }
-.rk-help h3 { margin: 0 0 10px; font-size: 15px; color: #f2f4f5; }
+.rk-help h3 { margin: 0 0 10px; font-size: 15px; color: var(--rk-ink); }
 .rk-help h4 { margin: 18px 0 6px; font-size: 13px; color: #c3cad1; }
 .rk-help p { margin: 0 0 8px; color: #b6bec6; max-width: 76ch; }
 .rk-help ul { color: #b6bec6; max-width: 76ch; }
@@ -125,28 +156,33 @@
 .rk-pick input { margin-right: 2px; vertical-align: middle; }
 
 .rk-reach { margin-top: 12px; }
-.rk-good-text { color: #6db56b; }
+.rk-good-text { color: var(--rk-good); }
 
 /* Commands are copied by hand off this page, so they get a monospace column. */
-.rk-mono { font-family: Menlo, Consolas, monospace; font-size: 11px; color: #d5d8dc; white-space: nowrap; }
+.rk-mono { font-family: Menlo, Consolas, monospace; font-size: 11px; color: var(--rk-body); white-space: nowrap; }
 
 /* A diagnosis with no remedy just tells somebody they are stuck. */
 .rk-remedy {
     margin-top: 4px; padding: 6px 9px;
     border-left: 2px solid #f8be34; background: #23272e;
-    color: #d5d8dc; font-size: 11px; line-height: 1.5;
+    color: var(--rk-body); font-size: 11px; line-height: 1.5;
 }
-.rk-remedy b { color: #f8be34; }
+.rk-remedy b { color: var(--rk-warning); }
 .rk-remedy code {
-    background: #1a1d21; color: #f2f4f5; padding: 1px 5px;
+    background: var(--rk-surface); color: var(--rk-ink); padding: 1px 5px;
     border-radius: 2px; font-size: 11px;
 }
 
-/* Index-name fields on the setup page. */
-.rk-input {
+/* Index-name and select fields on admin/setup pages. */
+.rk-input,
+.rk-select {
     width: 100%; min-width: 220px; box-sizing: border-box;
     padding: 6px 9px; font-family: inherit; font-size: 13px;
     background: #12181f; color: #dce6f0;
     border: 1px solid #3a4a5a; border-radius: 3px;
 }
-.rk-input:focus { outline: none; border-color: #7cc0ec; }
+.rk-select { width: auto; }
+.rk-input:focus,
+.rk-select:focus { outline: none; border-color: var(--rk-link); }
+.rk-input:disabled,
+.rk-select:disabled { opacity: 0.55; cursor: not-allowed; }

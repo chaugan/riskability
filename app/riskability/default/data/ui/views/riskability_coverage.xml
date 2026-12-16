@@ -11,7 +11,6 @@
        Each filter still needs an "everything" value, because a search token
        cannot be conditional: the panels are malformed until the token exists. -->
   <init>
-    <set token="eco_filter">type=*</set>
     <set token="eco_label"></set>
     <set token="eco_name">*</set>
     <set token="eol_pick">*</set>
@@ -21,7 +20,7 @@
   <row>
     <panel>
       <html>
-        <div class="rk-status rk-warn" style="margin:0 0 4px;">
+        <div class="rk-status rk-warn rk-help-note" style="margin:0 0 4px;">
           <b>A low finding count is not the same as a secure fleet.</b>
           <span>Components below with no feed coverage are unassessed, not clean. Kernel
           modules, GitHub Actions and unmanaged binaries have no vulnerability feed at all;
@@ -57,7 +56,6 @@
              either gets a destination on this page or gets drilldown disabled;
              it never gets left on the default. -->
         <drilldown>
-          <set token="eco_filter">type="$row.type$"</set>
           <set token="eco_label">$row.type$</set>
           <set token="eco_name">$row.type$</set>
           <set token="eco_any">1</set>
@@ -91,7 +89,7 @@
         <search>
           <query>| inputlookup riskability_hostecostate_lookup
 | where hostname="__fleet__"
-| search $eco_filter$
+| search type=$eco_name|s$
 | rename instances AS components
 | stats sum(components) AS components, sum(with_identifier) AS with_identifier BY type
 | eval without_identifier = components - with_identifier
@@ -107,20 +105,26 @@
       </viz>
     </panel>
     <panel>
-      <title>Components by filesystem root</title>
+      <title>Open findings by filesystem root</title>
       <viz type="riskability.riskability_grid">
         <search>
           <query>| `riskability_open_findings`
 | search ecosystem=$eco_name|s$
-| eval root = if(scope_id!="", scope_id, "host")
+| eval root = if(isnull(scope_id) OR scope_id="" OR scope_id="/", "host", scope_id)
 | stats dc(package) AS packages, dc(cve_id) AS cves BY root, hostname
 | sort 50000 - packages
-| rename root AS "Root", hostname AS "Host", packages AS "Packages", cves AS "CVEs"</query>
+| rename root AS "Root", hostname AS "Host", packages AS "Packages with open findings", cves AS "Open CVEs"</query>
         </search>
         <option name="riskability.riskability_grid.drilldown">disabled</option>
-        <option name="riskability.riskability_grid.emptyText">No inventory received yet.</option>
+        <option name="riskability.riskability_grid.emptyText">No open findings in any filesystem root for this selection. A clean filesystem root with zero open findings does not appear here.</option>
         <option name="riskability.riskability_grid.filterNote">$eco_label$</option>
       </viz>
+      <html>
+        <div class="rk-status rk-note rk-help-note">
+          <b>Counts open findings by root, not total installed components.</b>
+          <span>A filesystem root with no open findings is absent from this table rather than listed at zero; use the ecosystem tables beside and below it for full inventory coverage.</span>
+        </div>
+      </html>
     </panel>
   </row>
 
@@ -131,7 +135,7 @@
         <search>
           <query>| inputlookup riskability_hostecostate_lookup
 | where hostname="__fleet__"
-| search $eco_filter$
+| search type=$eco_name|s$
 | stats sum(instances) AS components, sum(cpe_ident) AS cpe_ident BY type
 | append [| `riskability_feed_ecosystems` | rename ecosystem AS type]
 | eventstats max(eval(if(type=="cpe", feed_ranges, null()))) AS cpe_ranges
@@ -209,7 +213,7 @@
         <option name="height">420</option>
       </viz>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>This is the only panel that can catch data lost on the way in.</b>
           <span>
             swinv states in every scan how many components it found. Everything downstream
@@ -257,7 +261,7 @@
         <option name="height">420</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>This one is arithmetic, not inference.</b>
           <span>
             Everywhere else on this page Windows is the weak case: the software carries no
@@ -305,6 +309,7 @@
       </input>
       <input type="multiselect" token="eol_products" searchWhenChanged="true">
         <label>Products</label>
+        <choice value="*">All products</choice>
         <search>
           <query>| inputlookup riskability_eolstate_lookup
   | where coalesce(eol_from, "") != ""
@@ -316,9 +321,7 @@
         </search>
         <fieldForLabel>product_line</fieldForLabel>
         <fieldForValue>product_line</fieldForValue>
-        <valuePrefix>"</valuePrefix>
-        <valueSuffix>"</valueSuffix>
-        <delimiter>,</delimiter>
+        <delimiter>||</delimiter>
         <default>*</default>
         <initialValue>*</initialValue>
       </input>
@@ -328,9 +331,13 @@
 | where coalesce(eol_from, "") != ""
 | eval eol_at = strptime(eol_from, "%Y-%m-%d")
 | eval days = round((eol_at - now()) / 86400)
-| where days &lt;= (30.44 * $eol_horizon$)
+| eval rk_horizon_n = tonumber($eol_horizon|s$)
+| eval rk_horizon = if(isnotnull(rk_horizon_n) AND rk_horizon_n &gt;= 1 AND rk_horizon_n &lt;= 120, rk_horizon_n, 6)
+| where days &lt;= (30.44 * rk_horizon)
 | eval product_line = coalesce(label, product) . " " . cycle
-| search product_line IN ($eol_products$)
+| eval rk_prods_raw = trim($eol_products|s$)
+| eval rk_prods = split(rk_prods_raw, "||")
+| where rk_prods_raw == "" OR rk_prods == "*" OR rk_prods == product_line
 | stats min(eol_at) AS eol_at, min(days) AS days, dc(hostname) AS hosts BY product_line
 | sort 400 days
 | eval eol_ms = eol_at * 1000
@@ -353,7 +360,7 @@
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status rk-note">
+        <div class="rk-status rk-note rk-help-note">
           <b>Everything already past its date, plus everything due within the window.</b>
           <span>
             The window looks forward only. Whatever is chosen here sets how far into the

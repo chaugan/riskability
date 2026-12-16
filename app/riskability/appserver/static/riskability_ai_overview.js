@@ -1,24 +1,29 @@
 /*
  * AI prioritization overview -- the user-facing page of the analysis pipeline.
  *
- * Reads entirely from precomputed KV (verdicts cache + summary), served by
- * the status handler in under a second. No searches on page load.
+ * Reads entirely from precomputed KV (verdicts cache + current per-finding
+ * scores + summary), served by the status handler in under a second. No
+ * searches on page load.
  *
  * Features:
- * - Tier filter buttons with live counts (All / P0 / P1 / P2 / P3 / P4)
- * - CVE links to the encyclopedia
- * - Advisory title in full, software with vendor and installed version,
- *   severity, EPSS, KEV, exposure context
- * - On-demand deep explanation per row, cached with the verdict
- * - Coverage tiles (analysed / awaiting)
+ * - Freshness-aware summary & coverage tiles (valid, expired >7d, pending,
+ *   last model analysis distinct from last expansion)
+ * - Highest-scoring current finding per CVE merged with cached rationale/metadata
+ * - Single sea chart instance with proper resize listener and teardown lifecycle
+ * - Accessible chart data table and keyboard CVE filter links
+ * - Accessible tier filter, connected search label, keyboard-sortable headers,
+ *   live status announcements and focus preservation
+ * - Async, pollable on-demand deep explanation per row with distinct error,
+ *   stale, unsaved and saved states, preserving saved answers on failure
  * - Self-hiding when AI is switched off
  */
 (function () {
     "use strict";
 
-    var state = null;      // the status endpoint reply
+    var state = null;       // the status endpoint reply
     var tierFilter = "all"; // current filter selection
-    var page = 0;          // zero based page index into the filtered rows
+    var cveFilter = null;   // set by clicking a stem in the sea chart or alt link
+    var page = 0;           // zero based page index into the filtered rows
     var pageSize = 25;
     // Sort and text filter over the loaded verdicts, client side, on top of
     // the tier filter and the pager. Score descending is the queue's natural
@@ -29,16 +34,34 @@
     var sortDir = -1;
     var textFilter = "";
 
+    // Chart and async timer lifecycle handles. Kept module-scoped so table
+    // interactions never recreate the chart or stack resize listeners, and
+    // everything disposes cleanly on teardown.
+    var seaChart = null;
+    var seaResizeHandler = null;
+    var filterTimer = null;
+    var activePollTimers = [];
+    var tornDown = false;
+
+    // Persistent DOM regions built once per data load; table interactions
+    // refresh only the queue results region and active button states.
+    var tierButtons = {};
+    var stemButtons = {};
+    var cveFilterHost = null;
+    var filterInputEl = null;
+    var filterClearBtn = null;
+    var queueResultsHost = null;
+    var liveRegion = null;
+    var rowIdSeq = 0;
+
     // Why this table is paged rather than long. Every analysed CVE used to be
     // written into the DOM at once: on the fleet this was built against that
     // is 5,753 rows, each carrying a rationale, a mitigation list and an
-    // explain button, and the page measured over a million pixels tall. A
-    // reader cannot use a million pixels and a browser should not have to lay
-    // them out. Paging is also the honest shape for the content: this is a
-    // work queue read from the top, so the rows that matter are the first
-    // ones, and anything past the first page is being browsed rather than
-    // worked.
+    // explain button, and the page measured over a million pixels tall.
     var PAGE_SIZES = [25, 50, 100];
+    var MAX_EXPLAIN_POLL_MS = 180000;
+    var DEFAULT_POLL_MS = 1500;
+    var VERDICT_TTL_SECONDS = 7 * 86400;
 
     function el(tag, className, text) {
         var node = document.createElement(tag);
@@ -48,35 +71,196 @@
     }
 
     function splunkRoot() {
-        var path = window.location.pathname;
+        var path = window.location.pathname || "";
         var i = path.indexOf("/app/");
         if (i < 0) return "";
         return path.slice(0, i);
-    }
-
-    function explainCve(cveId, force) {
-        return fetch(splunkRoot() + "/splunkd/__raw/services/riskability/ai_explain",
-                     {method: "POST",
-                      headers: {"Content-Type": "application/json",
-                                "X-Splunk-Form-Key": csrfToken(),
-                                "X-Requested-With": "XMLHttpRequest"},
-                      credentials: "same-origin",
-                      body: JSON.stringify({cve_id: cveId, force: force ? "1" : "0"})})
-            .then(function (r) {
-                return r.json().then(function (j) {
-                    if (!r.ok) { throw new Error(j.error || ("HTTP " + r.status)); }
-                    return j;
-                });
-            });
     }
 
     function statusEndpoint() {
         return splunkRoot() + "/splunkd/__raw/services/riskability/ai_status";
     }
 
+    function explainEndpoint() {
+        return splunkRoot() + "/splunkd/__raw/services/riskability/ai_explain";
+    }
+
     function csrfToken() {
-        var m = document.cookie.match(/splunkweb_csrf_token_\d+=([^;]+)/);
+        var m = (document.cookie || "").match(/splunkweb_csrf_token_\d+=([^;]+)/);
         return m ? decodeURIComponent(m[1]) : "";
+    }
+
+    function makeApiError(kind, message, status) {
+        var err = new Error(message || "Request failed");
+        err.kind = kind || "error";
+        if (status !== undefined) err.status = status;
+        return err;
+    }
+
+    // Check HTTP status and content type BEFORE attempting JSON parsing.
+    // Prevents gateway/proxy HTML 504/502/403 pages from surfacing as
+    // "Unexpected token '<'" and preserves distinct timeout, denial,
+    // malformed and server-error classifications.
+    function parseApiResponse(r) {
+        var status = r && typeof r.status === "number" ? r.status : 0;
+        var ok = !!(r && r.ok);
+        var ct = "";
+        try {
+            if (r && r.headers && typeof r.headers.get === "function") {
+                ct = String(r.headers.get("content-type") || "").toLowerCase();
+            }
+        } catch (e) {
+            ct = "";
+        }
+        return r.text().then(function (raw) {
+            var text = String(raw === undefined || raw === null ? "" : raw);
+            var trimmed = text.trim();
+            var looksHtml = ct.indexOf("text/html") >= 0 || /^<!doctype|^<html|^</i.test(trimmed);
+            var looksJson = ct.indexOf("json") >= 0 || /^[\[{]/.test(trimmed);
+            var parsed = null;
+
+            if (looksJson && trimmed && !looksHtml) {
+                try {
+                    var candidate = JSON.parse(trimmed);
+                    if (candidate && typeof candidate === "object") {
+                        parsed = candidate;
+                    }
+                } catch (e) {
+                    parsed = null;
+                }
+            }
+
+            if (!ok) {
+                var srvErr = parsed && parsed.error ? String(parsed.error) : "";
+                var srvKind = parsed && parsed.error_kind ? String(parsed.error_kind) : "";
+                if (status === 408 || status === 504 || srvKind === "timeout") {
+                    throw makeApiError(
+                        "timeout",
+                        srvErr || ("The request timed out before the model answered (HTTP " + status + ")."),
+                        status
+                    );
+                }
+                if (status === 401 || status === 403 || srvKind === "denied") {
+                    throw makeApiError(
+                        "denied",
+                        srvErr || ("Access denied (HTTP " + status + "). Asking the model requires the riskability_ai_explain capability."),
+                        status
+                    );
+                }
+                if (status === 409 || srvKind === "disabled") {
+                    throw makeApiError(
+                        "disabled",
+                        srvErr || "AI analysis is switched off.",
+                        status
+                    );
+                }
+                if (status === 404 || srvKind === "not_found") {
+                    throw makeApiError(
+                        "not_found",
+                        srvErr || "No analysis is available for this CVE yet.",
+                        status
+                    );
+                }
+                if (status === 502 || status === 503 || srvKind === "endpoint") {
+                    throw makeApiError(
+                        "endpoint",
+                        srvErr || ("The model endpoint or Splunk proxy did not answer (HTTP " + status + ")."),
+                        status
+                    );
+                }
+                throw makeApiError(
+                    srvKind || "http",
+                    srvErr || ("Server answered HTTP " + status + (looksHtml ? " (HTML error page)." : ".")),
+                    status
+                );
+            }
+
+            if (!parsed) {
+                throw makeApiError(
+                    "malformed",
+                    "The server returned an unexpected non-JSON response (HTTP " + status + ").",
+                    status
+                );
+            }
+            return { status: status, data: parsed };
+        });
+    }
+
+    function postExplain(payload) {
+        return fetch(explainEndpoint(), {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-Splunk-Form-Key": csrfToken(),
+                "X-Requested-With": "XMLHttpRequest"
+            },
+            credentials: "same-origin",
+            body: JSON.stringify(payload)
+        }).then(parseApiResponse);
+    }
+
+    function schedulePoll(fn, delayMs) {
+        var handle = null;
+        handle = setTimeout(function () {
+            var idx = activePollTimers.indexOf(handle);
+            if (idx >= 0) activePollTimers.splice(idx, 1);
+            if (tornDown) return;
+            fn();
+        }, delayMs);
+        activePollTimers.push(handle);
+        return handle;
+    }
+
+    function explainCve(cveId, force, onProgress) {
+        var startedAt = Date.now();
+
+        function handleJobReply(res) {
+            var data = res.data || {};
+            if (data.status === "failed") {
+                throw makeApiError(
+                    data.error_kind || "endpoint",
+                    data.error || "The model could not produce an explanation.",
+                    res.status
+                );
+            }
+            if (data.status === "running" || (res.status === 202 && data.job_id)) {
+                if (!data.job_id) {
+                    throw makeApiError(
+                        "malformed",
+                        "The server accepted the request without returning a job ID.",
+                        res.status
+                    );
+                }
+                if (Date.now() - startedAt >= MAX_EXPLAIN_POLL_MS) {
+                    throw makeApiError(
+                        "timeout",
+                        "Still waiting for the model after " + Math.round(MAX_EXPLAIN_POLL_MS / 1000)
+                        + " seconds. Try again later to check for a saved answer.",
+                        504
+                    );
+                }
+                if (typeof onProgress === "function") {
+                    onProgress(data.deduplicated
+                        ? "Joining an explanation already in progress\u2026"
+                        : "Waiting for the model\u2026");
+                }
+                var waitMs = Number(data.poll_after_ms);
+                if (!isFinite(waitMs) || waitMs <= 0) waitMs = DEFAULT_POLL_MS;
+                else if (waitMs < 50) waitMs = 50;
+                else if (waitMs > 5000) waitMs = 5000;
+                return new Promise(function (resolve, reject) {
+                    schedulePoll(function () {
+                        postExplain({ action: "status", job_id: data.job_id })
+                            .then(handleJobReply)
+                            .then(resolve, reject);
+                    }, waitMs);
+                });
+            }
+            return data;
+        }
+
+        return postExplain({ cve_id: cveId, force: force ? "1" : "0" })
+            .then(handleJobReply);
     }
 
     function hideNavItem() {
@@ -89,7 +273,7 @@
     }
 
     function humanAge(epochSeconds) {
-        if (!epochSeconds) return "never";
+        if (!epochSeconds || Number(epochSeconds) <= 0) return "never";
         var secs = Math.floor(Date.now() / 1000) - Number(epochSeconds);
         if (secs < 0) secs = 0;
         if (secs < 3600) return Math.max(0, Math.floor(secs / 60)) + " min ago";
@@ -97,8 +281,55 @@
         return Math.floor(secs / 86400) + " d ago";
     }
 
+    function announce(message) {
+        if (liveRegion && message) {
+            liveRegion.textContent = "";
+            liveRegion.textContent = String(message);
+        }
+    }
+
+    function disposeSeaChart() {
+        if (seaResizeHandler) {
+            try { window.removeEventListener("resize", seaResizeHandler); } catch (e) {}
+            seaResizeHandler = null;
+        }
+        if (seaChart) {
+            try {
+                if (typeof seaChart.dispose === "function") seaChart.dispose();
+            } catch (e) {}
+            seaChart = null;
+        }
+    }
+
+    function teardown() {
+        tornDown = true;
+        disposeSeaChart();
+        if (filterTimer) {
+            clearTimeout(filterTimer);
+            filterTimer = null;
+        }
+        activePollTimers.forEach(function (h) { clearTimeout(h); });
+        activePollTimers = [];
+        try { window.removeEventListener("pagehide", teardown); } catch (e) {}
+        try { window.removeEventListener("beforeunload", teardown); } catch (e) {}
+    }
+
+    window.addEventListener("pagehide", teardown);
+    window.addEventListener("beforeunload", teardown);
+    window.RiskabilityAIOverview = {
+        teardown: teardown,
+        parseApiResponse: parseApiResponse
+    };
+
     var TIER_CLASS = { "P0": "rk-ai-p0", "P1": "rk-ai-p1", "P2": "rk-ai-p2", "P3": "rk-ai-p3", "P4": "rk-ai-p4" };
     var TIERS = ["P0", "P1", "P2", "P3", "P4"];
+    var SEA_BANDS = [
+        { key: "0", label: "<1% EPSS" },
+        { key: "1", label: "1\u20135% EPSS" },
+        { key: "2", label: "5\u201320% EPSS" },
+        { key: "3", label: "20\u201350% EPSS" },
+        { key: "4", label: ">50% EPSS" }
+    ];
 
     function tierBadge(tier) {
         return el("span", "rk-ai-tier " + (TIER_CLASS[tier] || "rk-ai-p4"), tier || "?");
@@ -111,30 +342,24 @@
         method: "GET",
         headers: { "X-Splunk-Form-Key": csrfToken(), "X-Requested-With": "XMLHttpRequest" },
         credentials: "same-origin"
-    }).then(function (r) {
-        return r.text().then(function (text) {
-            if (!r.ok) throw new Error("HTTP " + r.status);
-            return JSON.parse(text);
-        });
-    }).then(function (s) {
+    }).then(parseApiResponse).then(function (res) {
+        var s = res.data;
         if (!s || s.enabled !== true) {
-            // The page's ACL keeps it out of every non-admin's navigation while
-            // AI is off, so anybody who can see this is an administrator, and
-            // a blank panel tells them nothing. Say what the state is and
-            // where it is changed.
             hideNavItem();
             renderDisabled();
             return;
         }
         state = s;
-        render();
+        mountShell(state.overview || {});
     }).catch(function () {
         hideNavItem();
         renderUnreachable();
     });
 
     function notice(title, body, cls) {
+        disposeSeaChart();
         var box = el("div", "rk-status " + (cls || ""));
+        box.setAttribute("role", cls === "rk-bad" ? "alert" : "status");
         box.appendChild(el("b", null, title));
         box.appendChild(el("span", null, body));
         root.textContent = "";
@@ -159,73 +384,158 @@
                "rk-bad");
     }
 
-    var cveFilter = null;   // set by clicking a stem in the sea chart
-
-    // Re-rendering empties the root, which collapses the document for one
-    // frame; the browser clamps the scroll position to the new, short page,
-    // and the reader lands at the top every time they turn a page or change
-    // the rows per page. Everything that re-renders goes through this, which
-    // remembers the offset and puts it back once the new content has laid
-    // out. A pager that moves the page is a pager people stop using.
     function preserveScroll(fn) {
         var y = window.scrollY || window.pageYOffset || 0;
         fn();
-        window.scrollTo(0, y);
-        if (window.requestAnimationFrame) {
-            window.requestAnimationFrame(function () { window.scrollTo(0, y); });
+        if (typeof window.scrollTo === "function") {
+            window.scrollTo(0, y);
+            if (window.requestAnimationFrame) {
+                window.requestAnimationFrame(function () { window.scrollTo(0, y); });
+            }
         }
     }
 
-    function render() {
-        preserveScroll(renderNow);
-    }
-
-    function renderNow() {
+    // Build the page shell ONCE per data load. Paging, sorting, tier filters,
+    // text search and chart stem picks call renderQueue() so the sea chart,
+    // its single resize handler, the method accordions and the filter input
+    // stay mounted and intact.
+    function mountShell(ov) {
+        tornDown = false;
+        disposeSeaChart();
         root.textContent = "";
-        var ov = state.overview || {};
+        tierButtons = {};
+        stemButtons = {};
+
         buildSummary(ov);
         buildCoverage(ov);
         buildAnswerQuality(ov);
         buildMethod();
         buildSea(ov);
-        buildTierFilter(ov);
-        buildTable(ov);
+        buildQueueShell(ov);
+        renderQueue();
     }
 
-    // The sea, and what rises out of it. Drawn above the table and never
-    // instead of it: the picture answers "how much is there and how little
-    // matters", the table answers "and what exactly do I do". Clicking a stem
-    // filters the table rather than replacing it, so the two stay one page.
+    function liftedForChart(results) {
+        return (results || []).filter(function (r) {
+            return r.priority_tier === "P0" || r.priority_tier === "P1";
+        }).sort(function (x, y) {
+            var byScore = Number(y.priority_score || 0) - Number(x.priority_score || 0);
+            if (byScore) return byScore;
+            var byEpss = Number(y.epss || 0) - Number(x.epss || 0);
+            if (byEpss) return byEpss;
+            var byKev = (y.kev === "true" ? 1 : 0) - (x.kev === "true" ? 1 : 0);
+            if (byKev) return byKev;
+            return String(x.cve_id || "").localeCompare(String(y.cve_id || ""));
+        }).slice(0, 30);
+    }
+
+    function toggleCveFilter(cveId, source) {
+        cveFilter = (cveFilter === cveId) ? null : cveId;
+        page = 0;
+        renderQueue({
+            announceText: cveFilter
+                ? "Filtered prioritized CVEs to " + cveFilter + "."
+                : "Cleared CVE filter.",
+            focusSelector: source === "stem-btn" ? ('button.rk-ai-stem-btn[data-cve="' + cveId + '"]') : null
+        });
+    }
+
+    // The sea, and what rises out of it. Mounted once per load with one chart
+    // instance and one resize handler, plus an accessible data table and
+    // keyboard-focusable CVE filter buttons mirroring the canvas stems.
     function buildSea(ov) {
-        if (typeof window.RiskabilityAIChart === "undefined") return;
         var bands = {};
+        var seaTotal = 0;
         ["0", "1", "2", "3", "4"].forEach(function (b) {
             bands[b] = Number(ov["sea_" + b] || 0);
+            seaTotal += bands[b];
         });
-        var card = el("div", "rk-card");
+        var lifted = liftedForChart(ov.results || []);
+
+        var card = el("section", "rk-card");
+        card.setAttribute("aria-label", "Exploit likelihood overview chart");
         card.appendChild(el("h3", null, "The sea, and what rises out of it"));
         card.appendChild(el("p", "rk-dim",
             "Every open CVE in the fleet, banded by exploit likelihood. The few "
             + "the pipeline lifted above the waterline are drawn as stems. Hover "
-            + "one for the reasoning, click it to filter the table below."));
-        var host = el("div", "rk-ai-sea");
-        card.appendChild(host);
-        root.appendChild(card);
-        try {
-            var chart = window.RiskabilityAIChart.render(
-                host, {seaBands: bands, results: ov.results || []},
-                function (cveId) {
-                    cveFilter = (cveFilter === cveId) ? null : cveId;
-                    page = 0;
-                    render();
-                });
-            window.addEventListener("resize", function () {
-                try { chart.resize(); } catch (e) {}
-            });
-        } catch (e) {
-            host.parentNode.removeChild(host);
-            card.appendChild(el("p", "rk-dim", "The overview chart could not be drawn."));
+            + "one for the reasoning, click it to filter the table below, or use "
+            + "the keyboard-accessible chart data and CVE filter list underneath."));
+
+        if (typeof window.RiskabilityAIChart !== "undefined") {
+            var host = el("div", "rk-ai-sea");
+            host.setAttribute("role", "img");
+            host.setAttribute("aria-label",
+                "Exploit likelihood overview chart: " + seaTotal + " open CVEs across five EPSS bands, "
+                + lifted.length + " top P0/P1 CVEs shown above the waterline.");
+            card.appendChild(host);
+            root.appendChild(card);
+            try {
+                seaChart = window.RiskabilityAIChart.render(
+                    host, { seaBands: bands, results: ov.results || [] },
+                    function (cveId) {
+                        toggleCveFilter(cveId, "canvas");
+                    });
+                seaResizeHandler = function () {
+                    if (seaChart && typeof seaChart.resize === "function") {
+                        try { seaChart.resize(); } catch (e) {}
+                    }
+                };
+                window.addEventListener("resize", seaResizeHandler);
+            } catch (e) {
+                disposeSeaChart();
+                if (host.parentNode) host.parentNode.removeChild(host);
+                card.appendChild(el("p", "rk-dim", "The overview chart could not be drawn."));
+            }
+        } else {
+            root.appendChild(card);
         }
+
+        // Keyboard and screen-reader equivalent for canvas chart data + stem clicks.
+        var alt = el("details", "rk-ai-sea-alt");
+        alt.appendChild(el("summary", null,
+            "Chart data and keyboard CVE filter (" + lifted.length + " lifted above waterline)"));
+
+        var bandTable = el("table", "rk-table rk-ai-sea-table");
+        bandTable.appendChild(el("caption", "rk-sr-only", "Open CVEs by exploit likelihood band"));
+        var bHead = el("tr");
+        var thBand = el("th", null, "Exploit likelihood band");
+        thBand.scope = "col";
+        var thCount = el("th", "rk-num", "Open CVEs");
+        thCount.scope = "col";
+        bHead.appendChild(thBand);
+        bHead.appendChild(thCount);
+        bandTable.appendChild(bHead);
+        SEA_BANDS.forEach(function (b) {
+            var tr = el("tr");
+            tr.appendChild(el("td", null, b.label));
+            tr.appendChild(el("td", "rk-num", bands[b.key] || 0));
+            bandTable.appendChild(tr);
+        });
+        alt.appendChild(bandTable);
+
+        if (lifted.length) {
+            alt.appendChild(el("p", "rk-dim",
+                "Select a lifted CVE to filter the table below (same action as clicking a stem on the chart):"));
+            var list = el("div", "rk-ai-stem-list");
+            list.setAttribute("role", "group");
+            list.setAttribute("aria-label", "Filter table by lifted CVE");
+            lifted.forEach(function (r) {
+                var btn = el("button", "rk-ai-stem-btn " + (TIER_CLASS[r.priority_tier] || ""),
+                    r.cve_id + " \u00b7 " + r.priority_tier + " (" + r.priority_score + ")");
+                btn.type = "button";
+                btn.setAttribute("data-cve", r.cve_id);
+                btn.setAttribute("aria-pressed", cveFilter === r.cve_id ? "true" : "false");
+                btn.addEventListener("click", function () {
+                    toggleCveFilter(r.cve_id, "stem-btn");
+                });
+                stemButtons[r.cve_id] = btn;
+                list.appendChild(btn);
+            });
+            alt.appendChild(list);
+        } else {
+            alt.appendChild(el("p", "rk-dim", "No P0 or P1 CVEs are currently above the waterline."));
+        }
+        card.appendChild(alt);
     }
 
     // The weights, repeated here so a reader can check the arithmetic against
@@ -275,14 +585,13 @@
         var card = el("div", "rk-card rk-ai-method-card");
         card.appendChild(el("h3", null, "How this page works"));
 
-        // --- what the page is -------------------------------------------------
         var what = methodSection("What you are looking at", true);
         var p1 = el("p", null,
             "Every open CVE in the fleet is scored from measured facts, and the "
             + "few that score highest are sent to a language model for reasoning. "
             + "The chart shows the whole sea of CVEs banded by exploit "
             + "likelihood; the stems are the ones lifted above the waterline. "
-            + "The table is the work queue, in score order.");
+            + "The table shows the current highest-scoring finding per CVE, in score order.");
         what.appendChild(p1);
         what.appendChild(el("p", "rk-dim",
             "A tier is advice about the order of work, not a measurement. Nothing "
@@ -290,10 +599,6 @@
             + "on your estate."));
         card.appendChild(what);
 
-        // --- the division of labour, which is the part people get wrong --------
-        // Sent, received, used. Written in that order because that is the
-        // order a reader needs it in, and because the first question anybody
-        // asks about an app that calls a model is what left the building.
         var sent = methodSection("What is sent to the model", false);
         sent.appendChild(el("p", null,
             "One request per finding. Everything the model is given about your "
@@ -330,9 +635,12 @@
             "One JSON object per finding, against a fixed schema. This is where "
             + "each field ends up:"));
         var t3 = el("table", "rk-table rk-ai-weights");
+        t3.appendChild(el("caption", "rk-sr-only", "Model output fields and how they are used"));
         var h3 = el("tr");
         ["The model returns", "Where it is used"].forEach(function (x) {
-            h3.appendChild(el("th", null, x));
+            var th = el("th", null, x);
+            th.scope = "col";
+            h3.appendChild(th);
         });
         t3.appendChild(h3);
         [["rationale", "the Why column, on this page and on every finding the "
@@ -368,10 +676,6 @@
             + "queue."));
         card.appendChild(got);
 
-        // Which rows the model never saw. The source is stamped on every row
-        // and, until now, was printed as a bare "T0" or "T2" that the page
-        // never explained: a reader looking at a T0 row believed they were
-        // reading the model's reasoning when they were reading a rule.
         var src = methodSection("Not every row went to the model (T0 and T2)", false);
         src.appendChild(el("p", null,
             "Each row records which pass produced it, next to its age."));
@@ -398,15 +702,17 @@
             + "not recorded per row."));
         card.appendChild(src);
 
-        // --- the arithmetic ---------------------------------------------------
         var how = methodSection("How the score is calculated", false);
         how.appendChild(el("p", null,
             "Each term below is added once. The total is clamped to 0\u2013100 and "
             + "then read off the tier table."));
         var t = el("table", "rk-table rk-ai-weights");
+        t.appendChild(el("caption", "rk-sr-only", "Priority score weights"));
         var h = el("tr");
         ["Signal", "Weight", "Why it is there"].forEach(function (x) {
-            h.appendChild(el("th", null, x));
+            var th = el("th", null, x);
+            th.scope = "col";
+            h.appendChild(th);
         });
         t.appendChild(h);
         SCORE_ROWS.forEach(function (r) {
@@ -419,8 +725,13 @@
         how.appendChild(t);
 
         var t2 = el("table", "rk-table rk-ai-tiers");
+        t2.appendChild(el("caption", "rk-sr-only", "Priority tier thresholds"));
         var h2 = el("tr");
-        ["Tier", "Score", "Means"].forEach(function (x) { h2.appendChild(el("th", null, x)); });
+        ["Tier", "Score", "Means"].forEach(function (x) {
+            var th = el("th", null, x);
+            th.scope = "col";
+            h2.appendChild(th);
+        });
         t2.appendChild(h2);
         TIER_ROWS.forEach(function (r) {
             var tr = el("tr");
@@ -439,7 +750,6 @@
             + "computed from them at analysis time."));
         card.appendChild(how);
 
-        // --- confidence, which is not the score -------------------------------
         var conf = methodSection("Confidence, freshness and what is missing", false);
         conf.appendChild(el("p", null,
             "The confidence under each score is the model's own reported "
@@ -447,11 +757,13 @@
             + "into the score: a weak explanation of a KEV-listed, "
             + "internet-facing flaw is still that flaw."));
         conf.appendChild(el("p", "rk-dim",
-            "Each row records which pass produced it and how long ago. A verdict "
-            + "is re-analysed when the facts behind it move, not on a timer, so an "
-            + "old timestamp on an unchanged CVE is correct rather than stale."));
+            "Each row records which pass produced it and how long ago. Cached "
+            + "model verdicts expire after 7 days and are renewed on schedule "
+            + "or sooner when the facts behind a CVE move. Expired verdicts are "
+            + "counted separately above and excluded from the active queue until "
+            + "renewed."));
         conf.appendChild(el("p", "rk-dim",
-            "CVEs beyond the analysis budget are counted in the tiles above and "
+            "CVEs beyond the analysis budget are counted as pending above and "
             + "are absent from this table rather than shown as low priority. "
             + "Not yet analysed is not the same as not important."));
         card.appendChild(conf);
@@ -462,26 +774,10 @@
     // Markdown to DOM, for the explanation. Built with createElement and
     // textContent throughout, so nothing the model writes is ever parsed as
     // HTML: a model answer is untrusted text that happens to have structure.
-    // Supports what the explain prompt produces and no more: headings,
-    // paragraphs, bulleted and numbered lists, fenced code, and inline bold,
-    // italic and code. Anything else renders as the literal characters, which
-    // is the right failure for a security page.
     function renderMarkdown(text, into) {
-        // The model returns the whole answer on one line: bold labels inline,
-        // and two spaces where a paragraph break would be (measured: 3,042
-        // characters, zero newlines). Runs of two or more spaces are read as
-        // paragraph breaks before anything else, and a paragraph that is only
-        // a bold label is rendered as a heading rather than as a one-word
-        // paragraph. Fenced code is excluded from the space rule, since
-        // indentation inside it is content.
         var src = String(text || "").replace(/\r\n?/g, "\n");
         if (src.indexOf("```") < 0) {
             src = src.replace(/[ \t]{2,}/g, "\n\n");
-            // List items written inline: "- **Label**: text - **Label**: text"
-            // and "1. **Label**: text 2. **Label**: text". Each marker that is
-            // followed by a bold label starts its own line, which the list
-            // rules below then pick up. Only the labelled form is split, so a
-            // hyphen or a number inside ordinary prose is left alone.
             src = src.replace(/(^|[^\n])\s+-\s+(?=\*\*)/g, "$1\n- ");
             src = src.replace(/(^|[^\n])\s+(\d{1,2})[.)]\s+(?=\*\*)/g, "$1\n$2. ");
         }
@@ -529,7 +825,7 @@
             }
             if (h) {
                 flush();
-                var level = Math.min(6, h[1].length + 2);   // h1 in the model's answer is an h3 on the page
+                var level = Math.min(6, h[1].length + 2);
                 var hn = el("h" + level); inline(h[2], hn); into.appendChild(hn);
                 i += 1; continue;
             }
@@ -563,11 +859,21 @@
 
     function buildSummary(ov) {
         var tc = ov.tier_counts || {};
+        var validCount = ov.valid_cves !== undefined ? Number(ov.valid_cves || 0) : Number(ov.analyzed_cves || 0);
+        var modelAt = ov.last_analysis_at !== undefined ? Number(ov.last_analysis_at || 0) : Number(ov.latest_at || 0);
+        var expansionAt = Number(ov.last_expansion_at || ov.computed_at || 0);
+        var ttl = Number(ov.verdict_ttl_seconds || VERDICT_TTL_SECONDS);
+        var nowSec = Math.floor(Date.now() / 1000);
+        var modelStale = modelAt > 0 && (nowSec - modelAt) > ttl;
+
         var strip = el("div", "rk-ai-summary");
+        strip.setAttribute("role", "region");
+        strip.setAttribute("aria-label", "AI prioritization summary");
         strip.appendChild(tile(tc.P0 || 0, "P0, patch now", "rk-ai-p0"));
         strip.appendChild(tile(tc.P1 || 0, "P1, urgent", "rk-ai-p1"));
-        strip.appendChild(tile(ov.analyzed_cves || 0, "CVEs analysed"));
-        strip.appendChild(tile(humanAge(ov.latest_at), "last analysis"));
+        strip.appendChild(tile(validCount, "valid verdicts"));
+        strip.appendChild(tile(humanAge(modelAt), "last model analysis", modelStale ? "rk-ai-tile-warn" : ""));
+        strip.appendChild(tile(humanAge(expansionAt), "last expansion"));
         root.appendChild(strip);
         root.appendChild(el("p", "rk-dim",
             "Priorities are computed from Riskability's own measurements: reach, version evidence, " +
@@ -575,15 +881,11 @@
             "not decide the order. A tier is advice about order of work, not a measurement."));
     }
 
-    // How often the model contradicted its own evidence. Rendered as a caption
-    // under the tiles rather than as a tile of its own: it is a statement about
-    // how much to trust the words on this page, which belongs next to the
-    // sentence that introduces them, not competing with the counts for
-    // attention.
     function buildAnswerQuality(ov) {
         var checked = Number(ov.grounding_checked || 0);
         var flagged = Number(ov.grounding_flagged || 0);
         if (!checked || !flagged) { return; }
+        var validCount = ov.valid_cves !== undefined ? Number(ov.valid_cves || 0) : Number(ov.analyzed_cves || 0);
         var pct = Math.round(flagged * 1000 / checked) / 10;
         var line = el("p", "rk-dim rk-ai-quality");
         line.appendChild(el("b", null, flagged + " of the " + checked
@@ -592,80 +894,215 @@
             "contradict evidence the app measured and gave to the model. Those "
             + "rows are marked in the table. The priority is unaffected: it is "
             + "computed from the measurement, not from the answer."));
-        if (checked < Number(ov.analyzed_cves || 0)) {
+        if (checked < validCount) {
             line.appendChild(el("span", "rk-dim",
                 " Answers written before this check existed are in neither "
                 + "half of that figure, so it covers " + checked + " of "
-                + ov.analyzed_cves + " analysed CVEs and grows as the fleet is "
+                + validCount + " valid verdicts and grows as the fleet is "
                 + "re-analysed."));
         }
         root.appendChild(line);
     }
 
     function buildCoverage(ov) {
+        var openCves = Number(ov.open_cves || 0);
+        var validCves = ov.valid_cves !== undefined ? Number(ov.valid_cves || 0) : Number(ov.analyzed_cves || 0);
+        var expiredCves = Number(ov.expired_cves || 0);
+        var pendingCves = ov.pending_cves !== undefined
+            ? Number(ov.pending_cves || 0)
+            : Math.max(0, openCves - validCves - expiredCves);
+
         var strip = el("div", "rk-ai-summary");
-        var awaiting = Math.max(0, (ov.open_cves || 0) - (ov.analyzed_cves || 0));
-        if (ov.open_cves) strip.appendChild(tile(ov.open_cves, "open CVEs in fleet"));
-        if (awaiting > 0) strip.appendChild(tile(awaiting, "awaiting analysis budget"));
-        // No "failed analyses" tile: failures are reported per run and never
-        // cached, so this page has no honest number for them. The analyze
-        // saved search's job history is where a run's health is counted.
+        strip.setAttribute("role", "region");
+        strip.setAttribute("aria-label", "AI coverage and freshness");
+        if (openCves > 0) strip.appendChild(tile(openCves, "open CVEs in fleet"));
+        if (expiredCves > 0 || openCves > 0) {
+            strip.appendChild(tile(expiredCves, "expired verdicts (>7d)", expiredCves > 0 ? "rk-ai-tile-warn" : ""));
+        }
+        if (pendingCves > 0 || openCves > 0) {
+            strip.appendChild(tile(pendingCves, "pending analysis"));
+        }
         if (strip.children.length > 0) root.appendChild(strip);
+
+        // Live operational warning: uses its own class (not .rk-status) so
+        // toggling Panel notes off never hides stale-verdict data quality alerts.
+        if (expiredCves > 0) {
+            var warn = el("div", "rk-ai-freshness-warn");
+            warn.setAttribute("role", "status");
+            warn.appendChild(el("b", null,
+                expiredCves + (expiredCves === 1 ? " cached verdict has" : " cached verdicts have")
+                + " expired (>7 days old). "));
+            warn.appendChild(document.createTextNode(
+                "Expired verdicts are excluded from the active queue until renewed by the model "
+                + "analysis pipeline. Last model analysis: "
+                + humanAge(ov.last_analysis_at || 0) + "; last expansion: "
+                + humanAge(ov.last_expansion_at || ov.computed_at || 0) + "."));
+            root.appendChild(warn);
+        }
     }
 
-    function buildTierFilter(ov) {
+    function buildQueueShell(ov) {
         var tc = ov.tier_counts || {};
         var all = (ov.results || []).length;
-        var bar = el("div", "rk-ai-filter-bar");
 
-        function btn(tier, label, count, cls) {
+        // Tier filter bar (kept mounted; buttons update in place to preserve focus).
+        var bar = el("div", "rk-ai-filter-bar");
+        bar.setAttribute("role", "group");
+        bar.setAttribute("aria-label", "Filter by priority tier");
+
+        function makeTierBtn(tier, label, count, cls) {
             var b = el("button", "rk-ai-filter-btn " + (cls || "") +
                        (tierFilter === tier ? " rk-ai-filter-active" : ""),
                        label + " (" + count + ")");
             b.type = "button";
+            b.setAttribute("aria-pressed", tierFilter === tier ? "true" : "false");
             b.addEventListener("click", function () {
                 tierFilter = tier;
                 page = 0;
-                render();
+                renderQueue({
+                    announceText: "Showing " + (tier === "all" ? "all tiers" : "tier " + tier) + "."
+                });
             });
+            tierButtons[tier] = b;
             return b;
         }
 
-        bar.appendChild(btn("all", "All", all, ""));
+        bar.appendChild(makeTierBtn("all", "All", all, ""));
         TIERS.forEach(function (t) {
-            bar.appendChild(btn(t, t, tc[t] || 0, TIER_CLASS[t]));
+            bar.appendChild(makeTierBtn(t, t, tc[t] || 0, TIER_CLASS[t]));
         });
         root.appendChild(bar);
-    }
 
-    function buildTable(ov) {
-        var card = el("div", "rk-card");
+        var card = el("section", "rk-card");
+        card.setAttribute("aria-label", "Prioritized CVEs");
         card.appendChild(el("h3", null, "Prioritized CVEs"));
         card.appendChild(el("p", "rk-dim",
-            "Sorted by score. Click a CVE to open the encyclopedia entry."));
-        root.appendChild(card);
+            "Sorted by current highest finding score per CVE. Open a CVE for its advisory or jump directly to open findings."));
 
+        cveFilterHost = el("div", "rk-ai-cve-filter-host");
+        card.appendChild(cveFilterHost);
+
+        // Connected label + persistent search input: stays mounted across renders
+        // so typing never discards focus or cursor selection.
+        var filterRow = el("div", "rk-ai-filter-row");
+        var filterLabel = el("label", "rk-sr-only", "Filter prioritized CVEs");
+        filterLabel.setAttribute("for", "rk-ai-filter-input");
+        filterRow.appendChild(filterLabel);
+
+        filterInputEl = el("input", "rk-ai-filter-input");
+        filterInputEl.id = "rk-ai-filter-input";
+        filterInputEl.type = "search";
+        filterInputEl.placeholder = "Filter these " + all + " rows: CVE, software, vendor, host, action, words in the reasoning";
+        filterInputEl.value = textFilter;
+        filterInputEl.addEventListener("input", function () {
+            var v = filterInputEl.value;
+            clearTimeout(filterTimer);
+            filterTimer = setTimeout(function () {
+                textFilter = v;
+                page = 0;
+                renderQueue();
+            }, 180);
+        });
+        filterInputEl.addEventListener("keydown", function (ev) {
+            if (ev.key === "Escape" && filterInputEl.value) {
+                clearTimeout(filterTimer);
+                filterInputEl.value = "";
+                textFilter = "";
+                page = 0;
+                renderQueue({ announceText: "Cleared text filter." });
+            }
+        });
+        filterRow.appendChild(filterInputEl);
+
+        filterClearBtn = el("button", "rk-ai-pager-btn", "Clear filter");
+        filterClearBtn.type = "button";
+        filterClearBtn.hidden = !textFilter.trim();
+        filterClearBtn.addEventListener("click", function () {
+            clearTimeout(filterTimer);
+            textFilter = "";
+            if (filterInputEl) {
+                filterInputEl.value = "";
+                filterInputEl.focus();
+            }
+            page = 0;
+            renderQueue({ announceText: "Cleared text filter." });
+        });
+        filterRow.appendChild(filterClearBtn);
+        card.appendChild(filterRow);
+
+        liveRegion = el("div", "rk-sr-only");
+        liveRegion.setAttribute("role", "status");
+        liveRegion.setAttribute("aria-live", "polite");
+        card.appendChild(liveRegion);
+
+        queueResultsHost = el("div", "rk-ai-queue-results");
+        card.appendChild(queueResultsHost);
+        root.appendChild(card);
+    }
+
+    function syncControlStates(tierMatchedCount) {
+        Object.keys(tierButtons).forEach(function (t) {
+            var b = tierButtons[t];
+            var active = (tierFilter === t);
+            b.setAttribute("aria-pressed", active ? "true" : "false");
+            var base = "rk-ai-filter-btn " + (t === "all" ? "" : (TIER_CLASS[t] || ""));
+            b.className = active ? (base + " rk-ai-filter-active") : base.trim();
+        });
+        Object.keys(stemButtons).forEach(function (cid) {
+            var sb = stemButtons[cid];
+            var active = (cveFilter === cid);
+            sb.setAttribute("aria-pressed", active ? "true" : "false");
+            sb.className = "rk-ai-stem-btn " + (sb.className.match(/rk-ai-p\d/) || [""])[0]
+                + (active ? " rk-ai-filter-active" : "");
+        });
+        if (filterInputEl) {
+            filterInputEl.placeholder = "Filter these " + tierMatchedCount
+                + " rows: CVE, software, vendor, host, action, words in the reasoning";
+        }
+        if (filterClearBtn) {
+            filterClearBtn.hidden = !textFilter.trim();
+        }
+        if (cveFilterHost) {
+            cveFilterHost.textContent = "";
+            if (cveFilter) {
+                var clear = el("button", "rk-ai-filter-btn rk-ai-filter-active",
+                    "Showing " + cveFilter + " \u2014 clear filter");
+                clear.type = "button";
+                clear.addEventListener("click", function () {
+                    cveFilter = null;
+                    page = 0;
+                    renderQueue({ announceText: "Cleared CVE filter." });
+                });
+                cveFilterHost.appendChild(clear);
+            }
+        }
+    }
+
+    function renderQueue(options) {
+        var opts = options || {};
+        preserveScroll(function () {
+            renderQueueNow(opts);
+        });
+    }
+
+    function renderQueueNow(opts) {
+        if (!state || !queueResultsHost) return;
+        var ov = state.overview || {};
         var rows = ov.results || [];
         var filtered = tierFilter === "all" ? rows : rows.filter(function (r) {
             return r.priority_tier === tierFilter;
         });
         if (cveFilter) {
             filtered = filtered.filter(function (r) { return r.cve_id === cveFilter; });
-            var clear = el("button", "rk-ai-filter-btn", "showing " + cveFilter + ", clear");
-            clear.type = "button";
-            clear.addEventListener("click", function () {
-                cveFilter = null; page = 0; render();
-            });
-            card.appendChild(clear);
         }
+        syncControlStates(filtered.length);
 
-        card.appendChild(filterBox(filtered.length));
         var needle = textFilter.trim().toLowerCase();
         if (needle) {
             var words = needle.split(/\s+/);
             filtered = filtered.filter(function (r) {
                 var hay = [r.cve_id, r.title, r.package, r.vendor, r.installed_version,
-                           r.recommended_action, r.rationale, r.priority_tier,
+                           r.asset_id, r.recommended_action, r.rationale, r.priority_tier,
                            r.exploitability_signal, r.exposure_zone]
                     .join(" ").toLowerCase();
                 return words.every(function (w) { return hay.indexOf(w) >= 0; });
@@ -673,36 +1110,19 @@
         }
         filtered = sorted(filtered);
 
+        queueResultsHost.textContent = "";
+
         if (!filtered.length) {
-            card.appendChild(el("p", "rk-dim",
-                needle ? "Nothing matches \u201c" + textFilter.trim() + "\u201d in this tier."
-                : rows.length ? "No " + tierFilter + " findings. Try another tier."
-                : "No analysis results yet. The first run happens after the queue " +
-                  "search completes and the GPU server works through it."));
+            var emptyMsg = needle ? ("Nothing matches \u201c" + textFilter.trim() + "\u201d in this tier.")
+                : rows.length ? ("No " + (cveFilter || tierFilter) + " findings. Try another filter.")
+                : (Number(ov.expired_cves || 0) > 0
+                    ? "All cached verdicts are older than 7 days and awaiting renewal."
+                    : "No valid analysis results yet. The first run happens after the queue "
+                      + "search completes and the GPU server works through it.");
+            queueResultsHost.appendChild(el("p", "rk-dim", emptyMsg));
+            announce(opts.announceText || emptyMsg);
             return;
         }
-
-        var tbl = el("table", "rk-table rk-ai-table");
-        var head = el("tr");
-        [["Tier", "priority_score"], ["Score", "priority_score"], ["CVE / Advisory", "cve_id"],
-         ["Software", "package"], ["Action", "recommended_action"], ["Why", null]].forEach(function (h) {
-            var th = el("th", h[1] ? "rk-ai-sortable" : null, h[0]);
-            if (h[1]) {
-                if (sortKey === h[1]) {
-                    th.className += " rk-ai-sorted";
-                    th.appendChild(el("span", "rk-ai-sort-arrow", sortDir < 0 ? " \u25be" : " \u25b4"));
-                }
-                th.title = "Sort by " + h[0];
-                th.addEventListener("click", function () {
-                    if (sortKey === h[1]) { sortDir = -sortDir; }
-                    else { sortKey = h[1]; sortDir = (h[1] === "priority_score") ? -1 : 1; }
-                    page = 0;
-                    render();
-                });
-            }
-            head.appendChild(th);
-        });
-        tbl.appendChild(head);
 
         var pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
         if (page > pageCount - 1) page = pageCount - 1;
@@ -710,204 +1130,369 @@
         var start = page * pageSize;
         var pageRows = filtered.slice(start, start + pageSize);
 
-        card.appendChild(pager(filtered.length, pageCount, start, pageRows.length));
+        queueResultsHost.appendChild(pager(filtered.length, pageCount, start, pageRows.length, "top"));
 
-        pageRows.forEach(function (row) {
-            var tr = el("tr");
-
-            var tier = el("td");
-            tier.appendChild(tierBadge(row.priority_tier));
-            tr.appendChild(tier);
-
-            var score = el("td", "rk-num");
-            score.appendChild(el("b", null, row.priority_score));
-            score.appendChild(el("div", "rk-dim", "conf " + (row.confidence || "?")));
-            tr.appendChild(score);
-
-            var cveCell = el("td", "rk-ai-cve");
-            var link = el("a", null, row.cve_id);
-            link.href = splunkRoot() + "/app/riskability/riskability_cve?form.cve_tok=" +
-                        encodeURIComponent(row.cve_id || "");
-            cveCell.appendChild(link);
-            // The advisory title is shown in full. It used to be cut at 90
-            // characters in JavaScript, with no ellipsis and nowhere to read
-            // the rest, which truncated most advisories mid-sentence. The
-            // column wraps instead; CSS decides the width, not a magic number.
-            if (row.title) {
-                cveCell.appendChild(el("div", "rk-ai-title", String(row.title)));
-            }
-            var signals = [];
-            if (row.severity) signals.push(row.severity);
-            if (row.kev === "true") signals.push("KEV");
-            // The model's exploitability read, shown at last. It is the one
-            // judgement on this page the app cannot measure for itself, it was
-            // being requested on every call, and nothing rendered it.
-            if (row.exploitability_signal &&
-                    row.exploitability_signal !== "none") {
-                signals.push(row.exploitability_signal);
-            }
-            if (row.epss && row.epss !== "" && row.epss !== "0") signals.push("EPSS " + row.epss);
-            if (row.exposure_zone) signals.push(row.exposure_zone);
-            if (signals.length) {
-                cveCell.appendChild(el("div", "rk-ai-signals", signals.join(" · ")));
-            }
-            tr.appendChild(cveCell);
-
-            // Whose software, which product, which copy. A priority list that
-            // names a CVE and not the thing the CVE is in makes the reader go
-            // and look it up, which is the work this page exists to save.
-            // vendor is absent for software the inventory reported without one
-            // (most Linux packages), and the line simply omits it rather than
-            // printing "unknown": the package name is the identity there.
-            var sw = el("td", "rk-ai-sw");
-            if (row.package) {
-                sw.appendChild(el("div", "rk-ai-pkg", row.package));
-            } else {
-                sw.appendChild(el("div", "rk-dim", "not identified"));
-            }
-            if (row.vendor) {
-                sw.appendChild(el("div", "rk-dim", row.vendor));
-            }
-            if (row.installed_version) {
-                sw.appendChild(el("div", "rk-dim", "installed " + row.installed_version));
-            }
-            tr.appendChild(sw);
-
-            tr.appendChild(el("td", null, row.recommended_action));
-
-            var why = el("td", "rk-ai-why");
-            why.appendChild(el("div", null, row.rationale || ""));
-            // Where this answer contradicts the evidence it was given. Shown
-            // against the sentence it undermines rather than in a summary
-            // somewhere else, because the reader who needs it is the one
-            // reading that sentence right now. The rationale is still printed
-            // in full: it remains the best explanation available, and a reader
-            // told which part to distrust is better served than one shown a
-            // blank cell.
-            var ground = [].concat(row.grounding || []);
-            if (ground.length) {
-                var warn = el("div", "rk-ai-ungrounded");
-                warn.appendChild(el("b", null, "Check this against the evidence: "));
-                warn.appendChild(document.createTextNode(ground.join("; ") + "."));
-                why.appendChild(warn);
-            }
-            var mits = [].concat(row.recommended_mitigations || []);
-            if (mits.length) {
-                var ul = el("ul", "rk-ai-mit");
-                mits.forEach(function (m) { ul.appendChild(el("li", null, m)); });
-                why.appendChild(ul);
-            }
-            var tech = [].concat(row.attck_techniques || []);
-            if (tech.length) {
-                why.appendChild(el("div", "rk-dim", "ATT&CK " + tech.join(", ")));
-            }
-            why.appendChild(el("div", "rk-dim",
-                (row.analysis_source || "") + " · " + humanAge(row.analysed_at)));
-
-            // Explain in depth, on demand, for the one row somebody stopped on.
-            // The scheduled pass answers a closed schema in 400 tokens because
-            // it is ranking thousands; this asks the same model to write for a
-            // person, and only when a person asked. The answer is stored with
-            // the verdict and shared: whoever asks first pays the model call,
-            // everyone after reads the stored answer, and a re-run replaces it.
-            var out = el("div", "rk-ai-explanation");
-            var explain = el("button", "rk-ai-explain", "Explain in depth");
-            explain.type = "button";
-            var meta = el("div", "rk-dim rk-ai-explain-meta");
-            var rerun = el("button", "rk-ai-explain rk-ai-rerun", "Re-run");
-            rerun.type = "button";
-            rerun.title = "Ask the model again and replace the saved answer";
-            rerun.hidden = true;
-
-            // A saved answer is not shown until asked for. A page of 25 rows
-            // with a rendered essay under each is unreadable, so a row with a
-            // saved explanation shows a green button saying one exists, and
-            // the answer opens under it on click. Re-run sits beside it once
-            // the answer is open.
-            var shown = false;
-            var saved = null;   // {text, when}
-
-            function showAnswer() {
-                out.textContent = "";
-                renderMarkdown(saved.text, out);
-                out.hidden = false;
-                shown = true;
-                meta.textContent = "saved" + (saved.when ? ", " + humanAge(saved.when) : "")
-                    + ". Re-run asks the model again and replaces it.";
-                explain.textContent = "Hide explanation";
-                explain.className = "rk-ai-explain";
-                rerun.hidden = !!(state && state.can_explain === false);
-            }
-            function hideAnswer() {
-                out.hidden = true;
-                shown = false;
-                meta.textContent = "";
-                explain.textContent = "Saved explanation available";
-                explain.className = "rk-ai-explain rk-ai-saved";
-                rerun.hidden = true;
-            }
-            function ask(force) {
-                explain.disabled = true; rerun.disabled = true;
-                explain.textContent = "Asking the model\u2026";
-                explainCve(row.cve_id, force).then(function (res) {
-                    saved = {text: res.explanation || "", when: res.explained_at};
-                    showAnswer();
-                    if (res.stored === false) {
-                        meta.textContent += " This answer could not be stored, so the next reader will ask again.";
-                    }
-                }).catch(function (e) {
-                    out.textContent = "Could not explain: " + e.message;
-                    out.hidden = false;
-                    explain.textContent = saved ? "Hide explanation" : "Try again";
-                }).then(function () { explain.disabled = false; rerun.disabled = false; });
-            }
-            explain.addEventListener("click", function () {
-                if (saved && shown) { hideAnswer(); }
-                else if (saved) { showAnswer(); }
-                else { ask(false); }
-            });
-            rerun.addEventListener("click", function () { ask(true); });
-            if (row.explanation) {
-                saved = {text: row.explanation, when: row.explained_at};
-                hideAnswer();
-            }
-            // Asking the model is gated on riskability_ai_explain (admin and
-            // sc_admin as shipped). A viewer without it can still read an
-            // answer somebody else asked for, but must not be handed a button
-            // that fails with a 403 after the click: say so on the button.
-            if (state && state.can_explain === false) {
-                rerun.hidden = true;
-                rerun.disabled = true;
-                if (!saved) {
-                    explain.disabled = true;
-                    explain.textContent = "Explain in depth (administrators)";
-                    explain.title = "Asking the model to explain a CVE needs the "
-                        + "riskability_ai_explain capability, which an administrator "
-                        + "grants. An explanation an administrator has asked for shows "
-                        + "here for everyone.";
+        var tbl = el("table", "rk-table rk-ai-table");
+        tbl.appendChild(el("caption", "rk-sr-only", "Prioritized CVEs work queue"));
+        var thead = el("thead");
+        var head = el("tr");
+        [["Tier", "priority_score"], ["Score", "priority_score"], ["CVE / Advisory", "cve_id"],
+         ["Software", "package"], ["Action", "recommended_action"], ["Why", null]].forEach(function (h, colIdx) {
+            var th = el("th");
+            th.scope = "col";
+            if (h[1]) {
+                var isSorted = (sortKey === h[1]);
+                th.setAttribute("aria-sort", isSorted ? (sortDir < 0 ? "descending" : "ascending") : "none");
+                var sortBtn = el("button", "rk-ai-sort-btn" + (isSorted ? " rk-ai-sorted" : ""), h[0]);
+                sortBtn.type = "button";
+                sortBtn.setAttribute("data-sort-col", String(colIdx));
+                sortBtn.title = "Sort by " + h[0];
+                if (isSorted) {
+                    var arrow = el("span", "rk-ai-sort-arrow", sortDir < 0 ? " \u25be" : " \u25b4");
+                    arrow.setAttribute("aria-hidden", "true");
+                    sortBtn.appendChild(arrow);
                 }
+                sortBtn.addEventListener("click", function () {
+                    if (sortKey === h[1]) { sortDir = -sortDir; }
+                    else { sortKey = h[1]; sortDir = (h[1] === "priority_score") ? -1 : 1; }
+                    page = 0;
+                    renderQueue({
+                        focusSelector: 'button.rk-ai-sort-btn[data-sort-col="' + colIdx + '"]',
+                        announceText: "Sorted by " + h[0] + (sortDir < 0 ? " descending." : " ascending.")
+                    });
+                });
+                th.appendChild(sortBtn);
+            } else {
+                th.textContent = h[0];
             }
-            var controls = el("div", "rk-ai-explain-controls");
-            controls.appendChild(explain);
-            controls.appendChild(rerun);
-            why.appendChild(controls);
-            why.appendChild(meta);
-            why.appendChild(out);
-            tr.appendChild(why);
-            tbl.appendChild(tr);
+            head.appendChild(th);
         });
-        // The table lives in its own scroll container. Splunk Web's header is
-        // 960px wide at minimum, so below that the PAGE scrolls sideways
-        // whatever this table does; above it the table must fit, and the
-        // column minimums below are chosen so it does at 960. The container is
-        // the backstop: if a future column pushes it wider, the table scrolls
-        // inside its card and the page does not.
+        thead.appendChild(head);
+        tbl.appendChild(thead);
+
+        var tbody = el("tbody");
+        pageRows.forEach(function (row) {
+            tbody.appendChild(buildTableRow(row));
+        });
+        tbl.appendChild(tbody);
+
         var wrap = el("div", "rk-ai-table-wrap");
         wrap.appendChild(tbl);
-        card.appendChild(wrap);
+        queueResultsHost.appendChild(wrap);
         if (pageCount > 1) {
-            card.appendChild(pager(filtered.length, pageCount, start, pageRows.length));
+            queueResultsHost.appendChild(pager(filtered.length, pageCount, start, pageRows.length, "bottom"));
         }
+
+        if (opts.focusSelector) {
+            try {
+                var target = root.querySelector(opts.focusSelector);
+                if (target && !target.disabled && typeof target.focus === "function") {
+                    target.focus();
+                }
+            } catch (e) {}
+        }
+        if (opts.announceText) {
+            announce(opts.announceText);
+        } else {
+            announce("Showing " + (start + 1) + " to " + (start + pageRows.length)
+                + " of " + filtered.length + " prioritized CVEs.");
+        }
+    }
+
+    function buildTableRow(row) {
+        var tr = el("tr");
+
+        var tier = el("td");
+        tier.appendChild(tierBadge(row.priority_tier));
+        tr.appendChild(tier);
+
+        var score = el("td", "rk-num");
+        score.appendChild(el("b", null, row.priority_score));
+        score.appendChild(el("div", "rk-dim", "conf " + (row.confidence !== undefined && row.confidence !== "" ? row.confidence : "?")));
+        tr.appendChild(score);
+
+        var cveCell = el("td", "rk-ai-cve");
+        var linkRow = el("div", "rk-ai-cve-links");
+        var link = el("a", null, row.cve_id);
+        link.href = splunkRoot() + "/app/riskability/riskability_cve?form.cve_tok="
+            + encodeURIComponent(row.cve_id || "");
+        link.setAttribute("aria-label", "Read advisory for " + (row.cve_id || ""));
+        linkRow.appendChild(link);
+
+        if (row.cve_id) {
+            var findLink = el("a", "rk-ai-findings-link", "View findings");
+            findLink.href = splunkRoot() + "/app/riskability/riskability_findings?form.cve_tok="
+                + encodeURIComponent(row.cve_id) + "&form.confidence_tok=*&form.accepted_tok=hide";
+            findLink.setAttribute("aria-label", "View open findings for " + row.cve_id);
+            linkRow.appendChild(findLink);
+        }
+        cveCell.appendChild(linkRow);
+
+        if (row.title) {
+            cveCell.appendChild(el("div", "rk-ai-title", String(row.title)));
+        }
+        var signals = [];
+        if (row.severity) signals.push(row.severity);
+        if (row.kev === "true") signals.push("KEV");
+        if (row.exploitability_signal && row.exploitability_signal !== "none") {
+            signals.push(row.exploitability_signal);
+        }
+        if (row.epss && row.epss !== "" && row.epss !== "0") signals.push("EPSS " + row.epss);
+        if (row.exposure_zone) signals.push(row.exposure_zone);
+        if (signals.length) {
+            cveCell.appendChild(el("div", "rk-ai-signals", signals.join(" \u00b7 ")));
+        }
+        tr.appendChild(cveCell);
+
+        var sw = el("td", "rk-ai-sw");
+        if (row.package) {
+            sw.appendChild(el("div", "rk-ai-pkg", row.package));
+        } else {
+            sw.appendChild(el("div", "rk-dim", "not identified"));
+        }
+        if (row.vendor) {
+            sw.appendChild(el("div", "rk-dim", row.vendor));
+        }
+        if (row.installed_version) {
+            sw.appendChild(el("div", "rk-dim", "installed " + row.installed_version));
+        }
+        if (row.asset_id) {
+            var hostNote = "highest on " + row.asset_id;
+            if (Number(row.asset_count || 0) > 1) {
+                hostNote += " (" + row.asset_count + " hosts)";
+            }
+            sw.appendChild(el("div", "rk-dim rk-ai-asset", hostNote));
+        }
+        tr.appendChild(sw);
+
+        tr.appendChild(el("td", null, row.recommended_action));
+
+        var why = el("td", "rk-ai-why");
+        why.appendChild(el("div", null, row.rationale || ""));
+        var ground = [].concat(row.grounding || []).filter(Boolean);
+        if (ground.length) {
+            var warn = el("div", "rk-ai-ungrounded");
+            warn.appendChild(el("b", null, "Check this against the evidence: "));
+            warn.appendChild(document.createTextNode(ground.join("; ") + "."));
+            why.appendChild(warn);
+        }
+        var mits = [].concat(row.recommended_mitigations || []).filter(Boolean);
+        if (mits.length) {
+            var ul = el("ul", "rk-ai-mit");
+            mits.forEach(function (m) { ul.appendChild(el("li", null, m)); });
+            why.appendChild(ul);
+        }
+        var tech = [].concat(row.attck_techniques || []).filter(Boolean);
+        if (tech.length) {
+            why.appendChild(el("div", "rk-dim", "ATT&CK " + tech.join(", ")));
+        }
+        why.appendChild(el("div", "rk-dim",
+            (row.analysis_source || "") + " \u00b7 " + humanAge(row.analysed_at)));
+
+        attachExplainControls(why, row);
+        tr.appendChild(why);
+        return tr;
+    }
+
+    function attachExplainControls(why, row) {
+        rowIdSeq += 1;
+        var outId = "rk-ai-exp-" + rowIdSeq;
+        var out = el("div", "rk-ai-explanation");
+        out.id = outId;
+        out.hidden = true;
+
+        var statusBox = el("div", "rk-ai-explain-status");
+        statusBox.setAttribute("role", "status");
+        statusBox.setAttribute("aria-live", "polite");
+        statusBox.hidden = true;
+
+        var explain = el("button", "rk-ai-explain", "Explain in depth");
+        explain.type = "button";
+        explain.setAttribute("aria-controls", outId);
+        explain.setAttribute("aria-expanded", "false");
+
+        var meta = el("div", "rk-dim rk-ai-explain-meta");
+        var rerun = el("button", "rk-ai-explain rk-ai-rerun", "Re-run");
+        rerun.type = "button";
+        rerun.title = "Ask the model again and replace the saved answer";
+        rerun.hidden = true;
+
+        var shown = false;
+        var saved = null;        // {text, when} — ONLY populated for genuine saved answers
+        var displayed = null;    // {text, when, mode: "saved" | "stale" | "unsaved"}
+
+        function showAnswer(entry) {
+            displayed = entry;
+            out.textContent = "";
+            renderMarkdown(entry.text, out);
+            out.hidden = false;
+            shown = true;
+            explain.setAttribute("aria-expanded", "true");
+            explain.textContent = "Hide explanation";
+            explain.className = "rk-ai-explain";
+            rerun.hidden = !!(state && state.can_explain === false);
+
+            if (entry.mode === "stale") {
+                meta.className = "rk-ai-explain-meta rk-ai-explain-warn";
+                meta.textContent = "Stale (not saved): the verdict changed while this explanation "
+                    + "was being generated. Reload the page for the updated verdict."
+                    + (saved ? " Previous saved explanation is still preserved." : "");
+            } else if (entry.mode === "unsaved") {
+                meta.className = "rk-ai-explain-meta rk-ai-explain-warn";
+                meta.textContent = "Not saved"
+                    + (entry.when ? " (generated " + humanAge(entry.when) + ")" : "")
+                    + ": this answer could not be written to the cache, so the next reader will ask again.";
+            } else {
+                meta.className = "rk-dim rk-ai-explain-meta";
+                meta.textContent = "Saved" + (entry.when ? ", " + humanAge(entry.when) : "")
+                    + ". Re-run asks the model again and replaces it.";
+            }
+        }
+
+        function hideAnswer() {
+            out.hidden = true;
+            shown = false;
+            meta.textContent = "";
+            meta.className = "rk-dim rk-ai-explain-meta";
+            explain.setAttribute("aria-expanded", "false");
+            if (saved) {
+                explain.textContent = "Saved explanation available";
+                explain.className = "rk-ai-explain rk-ai-saved";
+            } else if (displayed) {
+                explain.textContent = displayed.mode === "stale"
+                    ? "Show stale explanation"
+                    : "Show unsaved explanation";
+                explain.className = "rk-ai-explain";
+            } else {
+                explain.textContent = "Explain in depth";
+                explain.className = "rk-ai-explain";
+            }
+            rerun.hidden = true;
+        }
+
+        function setStatus(kind, msg) {
+            if (!msg) {
+                statusBox.textContent = "";
+                statusBox.hidden = true;
+                statusBox.className = "rk-ai-explain-status";
+                return;
+            }
+            var cls = "rk-ai-explain-status";
+            if (kind === "error") cls += " rk-ai-explain-error";
+            else if (kind === "warn") cls += " rk-ai-explain-warn";
+            statusBox.className = cls;
+            statusBox.textContent = msg;
+            statusBox.hidden = false;
+        }
+
+        function formatError(e) {
+            var kind = (e && e.kind) || "error";
+            var msg = (e && e.message) ? String(e.message) : "Unknown error.";
+            var prefix = "Could not explain: ";
+            if (kind === "timeout") prefix = "Request timed out: ";
+            else if (kind === "denied") prefix = "Access denied: ";
+            else if (kind === "disabled") prefix = "AI disabled: ";
+            else if (kind === "malformed") prefix = "Unexpected server response: ";
+            var suffix = "";
+            if (saved) {
+                suffix = shown
+                    ? " Showing the previous saved explanation."
+                    : " The previous saved explanation is preserved.";
+            }
+            return prefix + msg + suffix;
+        }
+
+        function ask(force) {
+            explain.disabled = true;
+            rerun.disabled = true;
+            explain.textContent = force ? "Re-running\u2026" : "Asking the model\u2026";
+            setStatus("info", force ? "Requesting a fresh explanation from the model\u2026" : "Asking the model\u2026");
+
+            explainCve(row.cve_id, force, function (progressText) {
+                explain.textContent = progressText;
+                setStatus("info", progressText);
+            }).then(function (res) {
+                var text = res.explanation || "";
+                if (res.stale === true) {
+                    showAnswer({ text: text, when: res.explained_at, mode: "stale" });
+                    setStatus("warn", "Verdict changed during the request; this answer is stale and was not saved.");
+                } else if (res.stored === false) {
+                    showAnswer({ text: text, when: res.explained_at, mode: "unsaved" });
+                    setStatus("warn", "Explanation was produced but could not be saved to the cache.");
+                } else {
+                    saved = { text: text, when: res.explained_at };
+                    row.explanation = saved.text;
+                    row.explained_at = saved.when;
+                    showAnswer({ text: saved.text, when: saved.when, mode: "saved" });
+                    setStatus("", "");
+                }
+            }).catch(function (e) {
+                // Preserve any existing saved explanation in `out` when a
+                // replacement fails; report the error in the live status box.
+                setStatus("error", formatError(e));
+                if (saved) {
+                    if (shown) {
+                        showAnswer({ text: saved.text, when: saved.when, mode: "saved" });
+                    } else {
+                        hideAnswer();
+                    }
+                } else if (displayed && shown) {
+                    explain.textContent = "Hide explanation";
+                } else if (e && e.kind === "denied") {
+                    explain.textContent = "Explain in depth (access denied)";
+                    explain.disabled = true;
+                    return;
+                } else {
+                    explain.textContent = "Try again";
+                }
+            }).then(function () {
+                if (!(state && state.can_explain === false && !saved)) {
+                    if (explain.textContent !== "Explain in depth (access denied)") {
+                        explain.disabled = false;
+                    }
+                }
+                rerun.disabled = !!(state && state.can_explain === false);
+            });
+        }
+
+        explain.addEventListener("click", function () {
+            if (shown) { hideAnswer(); }
+            else if (saved) { showAnswer({ text: saved.text, when: saved.when, mode: "saved" }); }
+            else if (displayed) { showAnswer(displayed); }
+            else { ask(false); }
+        });
+        rerun.addEventListener("click", function () { ask(true); });
+
+        if (row.explanation) {
+            saved = { text: row.explanation, when: row.explained_at };
+            hideAnswer();
+        }
+        if (row.has_verdict === false && !saved) {
+            explain.disabled = true;
+            explain.textContent = "Deterministic rule (no model verdict)";
+            explain.title = "This CVE was decided by deterministic T0 rules without a cached model verdict.";
+            rerun.hidden = true;
+            rerun.disabled = true;
+        } else if (state && state.can_explain === false) {
+            rerun.hidden = true;
+            rerun.disabled = true;
+            if (!saved) {
+                explain.disabled = true;
+                explain.textContent = "Explain in depth (administrators)";
+                explain.title = "Asking the model to explain a CVE needs the "
+                    + "riskability_ai_explain capability, which an administrator "
+                    + "grants. An explanation an administrator has asked for shows "
+                    + "here for everyone.";
+            }
+        }
+
+        var controls = el("div", "rk-ai-explain-controls");
+        controls.appendChild(explain);
+        controls.appendChild(rerun);
+        why.appendChild(controls);
+        why.appendChild(statusBox);
+        why.appendChild(meta);
+        why.appendChild(out);
     }
 
     function sorted(rows) {
@@ -919,51 +1504,14 @@
             else { x = String(x || "").toLowerCase(); y = String(y || "").toLowerCase(); }
             if (x < y) return -1 * dir;
             if (x > y) return 1 * dir;
-            // Ties keep score order, so sorting by software still lists the
-            // worst finding for that software first.
             return (Number(b.priority_score) || 0) - (Number(a.priority_score) || 0);
         });
         return out;
     }
 
-    var filterTimer = null;
-    function filterBox(total) {
-        var bar = el("div", "rk-ai-filter-row");
-        var input = el("input", "rk-ai-filter-input");
-        input.type = "search";
-        input.placeholder = "Filter these " + total + " rows: CVE, software, vendor, action, words in the reasoning";
-        input.value = textFilter;
-        input.setAttribute("aria-label", "Filter the table");
-        // Debounced, and re-rendered without losing the caret: the whole
-        // table is rebuilt on each change, so the input is recreated and
-        // given back its value and focus.
-        input.addEventListener("input", function () {
-            var v = input.value;
-            clearTimeout(filterTimer);
-            filterTimer = setTimeout(function () {
-                textFilter = v;
-                page = 0;
-                render();
-                var again = document.querySelector(".rk-ai-filter-input");
-                if (again) { again.focus(); again.setSelectionRange(v.length, v.length); }
-            }, 180);
-        });
-        bar.appendChild(input);
-        if (textFilter.trim()) {
-            var clear = el("button", "rk-ai-pager-btn", "clear");
-            clear.type = "button";
-            clear.addEventListener("click", function () { textFilter = ""; page = 0; render(); });
-            bar.appendChild(clear);
-        }
-        return bar;
-    }
-
-    // One pager, rendered above the table and again below it when there is
-    // more than one page. Above, because a reader needs to know how much they
-    // are looking at before they start reading; below, because after twenty
-    // five rows the top of the page is a long way back.
-    function pager(total, pageCount, start, shown) {
-        var bar = el("div", "rk-ai-pager");
+    function pager(total, pageCount, start, shown, slot) {
+        var bar = el("nav", "rk-ai-pager");
+        bar.setAttribute("aria-label", "Prioritized CVEs pagination" + (slot === "bottom" ? " (bottom)" : ""));
 
         var count = el("span", "rk-ai-pager-count");
         if (total === 0) {
@@ -976,47 +1524,53 @@
 
         if (pageCount > 1) {
             var nav = el("span", "rk-ai-pager-nav");
-            function step(label, target, enabled, title) {
+            function step(label, target, enabled, title, idKey) {
                 var b = el("button", "rk-ai-pager-btn", label);
                 b.type = "button";
-                if (title) b.title = title;
+                if (title) {
+                    b.title = title;
+                    b.setAttribute("aria-label", title);
+                }
+                b.setAttribute("data-pager-btn", slot + "-" + idKey);
                 b.disabled = !enabled;
                 if (enabled) {
                     b.addEventListener("click", function () {
                         page = target;
-                        // Stay exactly where the reader is. An earlier version
-                        // scrolled to the table after the re-render, which read
-                        // as the page jumping about, because the re-render had
-                        // already thrown the position away and the scroll was
-                        // a second movement on top of the first.
-                        render();
+                        renderQueue({
+                            focusSelector: 'button[data-pager-btn="' + slot + '-' + idKey + '"]',
+                            announceText: "Page " + (page + 1) + " of " + pageCount + "."
+                        });
                     });
                 }
                 return b;
             }
-            nav.appendChild(step("\u00ab first", 0, page > 0, "first page"));
-            nav.appendChild(step("\u2039 prev", page - 1, page > 0, "previous page"));
+            nav.appendChild(step("\u00ab first", 0, page > 0, "First page", "first"));
+            nav.appendChild(step("\u2039 prev", page - 1, page > 0, "Previous page", "prev"));
             nav.appendChild(el("span", "rk-ai-pager-page",
                                "page " + (page + 1) + " of " + pageCount));
-            nav.appendChild(step("next \u203a", page + 1, page < pageCount - 1, "next page"));
-            nav.appendChild(step("last \u00bb", pageCount - 1, page < pageCount - 1, "last page"));
+            nav.appendChild(step("next \u203a", page + 1, page < pageCount - 1, "Next page", "next"));
+            nav.appendChild(step("last \u00bb", pageCount - 1, page < pageCount - 1, "Last page", "last"));
             bar.appendChild(nav);
         }
 
         var sizes = el("span", "rk-ai-pager-size");
+        sizes.setAttribute("role", "group");
+        sizes.setAttribute("aria-label", "Rows per page");
         sizes.appendChild(el("span", "rk-dim", "rows "));
         PAGE_SIZES.forEach(function (n) {
-            var b = el("button", "rk-ai-pager-btn" +
-                       (n === pageSize ? " rk-ai-pager-active" : ""), String(n));
+            var active = (n === pageSize);
+            var b = el("button", "rk-ai-pager-btn" + (active ? " rk-ai-pager-active" : ""), String(n));
             b.type = "button";
+            b.setAttribute("aria-pressed", active ? "true" : "false");
+            b.setAttribute("data-page-size", slot + "-" + n);
             b.addEventListener("click", function () {
-                // Keep the reader where they are rather than where the old
-                // arithmetic put them: the row at the top of the current page
-                // stays at the top of the new one.
                 var anchor = page * pageSize;
                 pageSize = n;
                 page = Math.floor(anchor / pageSize);
-                render();
+                renderQueue({
+                    focusSelector: 'button[data-page-size="' + slot + '-' + n + '"]',
+                    announceText: "Showing " + n + " rows per page."
+                });
             });
             sizes.appendChild(b);
         });

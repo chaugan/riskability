@@ -86,8 +86,7 @@ def test_allowlist():
     # the allowlist marked produced by optimism rather than by a macro.
     check("the unproduced fields are marked, not quietly present",
           set(escalate.FIELD_ALLOWLIST) - escalate.PRODUCED_FIELDS
-          == {"rk_esc_sole_listener", "rk_esc_root_autorun_writable",
-              "rk_esc_route_evidence"})
+          == {"rk_esc_sole_listener", "rk_esc_root_autorun_writable"})
     modelish = [n for n in escalate.FIELD_ALLOWLIST
                 if "priority" in n or "verdict" in n or "rationale" in n or "tier" in n]
     # Nothing a model says can move an ordering. If that ever stops being true
@@ -512,23 +511,19 @@ def test_shipped_conf():
     rejected = [p for p in problems if p.kind == escalate.REJECT]
     check("no shipped rule is malformed or unsafe", not rejected,
           [str(p) for p in rejected])
-    check("every shipped rule ships switched off",
-          all(not r.enabled for r in rules), [r.name for r in rules if r.enabled])
-    check("so the shipped file compiles to no escalation at all",
-          escalate.to_spl(rules) == '| eval rk_esc_hits = null(), rk_esc_bump = 0',
-          escalate.to_spl(rules))
+    check("only the measured traffic rule is enabled",
+          [r.name for r in rules if r.enabled] == ["observed_route_the_binding_cannot_see"])
     unproduced = sorted(p.rule for p in problems if p.kind == escalate.UNPRODUCED)
     # Two of the four worked examples depend on a fleet wide rollup that does
     # not exist yet. They are refused with the reason said out loud, which is
     # the only honest state for a rule that would otherwise be switched on and
     # evaluate null for ever.
-    check("the three rules waiting on an unmeasured fact are named",
-          unproduced == ["observed_route_the_binding_cannot_see",
-                         "sole_listener_availability",
+    check("the two rules waiting on an unmeasured fact are named",
+          unproduced == ["sole_listener_availability",
                          "writable_root_autorun_local_flaw"], unproduced)
     check("the rules whose facts are all measured do load",
           sorted(r.name for r in rules) == ["listener_loads_the_library",
-                                            "no_supported_release_no_fix"],
+                                            "no_supported_release_no_fix", "observed_route_the_binding_cannot_see"],
           [r.name for r in rules])
     check("every shipped rule says why the five signals cannot catch it",
           all(len(r.description) > 200 for r in rules),
@@ -584,7 +579,7 @@ def test_route_evidence():
     check("the shipped rule compares against measured grades only",
           not suspects, suspects)
 
-    observed = {"rk_esc_route_evidence": "confirmed observed", "rk_esc_reach_rank": 0}
+    observed = {"rk_esc_route_evidence": "confirmed observed", "rk_esc_reach_rank": 3}
     assert_decisive(rule, observed,
                     decisive=["rk_esc_route_evidence", "rk_esc_reach_rank"])
 
@@ -605,16 +600,10 @@ def test_route_evidence():
     check("and neither does a blank grade, which is not a fifth value",
           not escalate.fires(rule, dict(observed, rk_esc_route_evidence="")))
 
-    # Same shape as the listener rule, and the same reason: where the binding
-    # is already a wildcard the five signals have the finding covered, and
-    # escalating there would be scoring exposure twice.
-    covered = escalate.mutate(observed, "rk_esc_reach_rank", to=3)
-    check("a package the score already calls internet facing is not escalated again",
-          not escalate.fires(rule, covered), covered)
-    for rank in (-1, 0, 1, 2):
+    for rank in (-1, 0, 1, 2, 3):
         row = dict(observed, rk_esc_reach_rank=rank)
-        check("a binding the score stepped down at reach_rank %d still is" % rank,
-              escalate.fires(rule, row), row)
+        check("only specific and wildcard listeners qualify, rank %d" % rank,
+              escalate.fires(rule, row) == (rank >= 2), row)
 
 
 def test_no_silent_drift():
@@ -654,6 +643,10 @@ def test_no_silent_drift():
     # 2. every PRODUCED field is assigned by the facts macro
     i = macros.index("[riskability_escalation_facts]")
     facts = macros[i:macros.index("iseval", i)]
+    i = macros.index("[riskability_escalation_enriched]")
+    facts += macros[i:macros.index("iseval", i)]
+    i = macros.index("[riskability_service_confirmation]")
+    facts += macros[i:macros.index("iseval", i)]
     assigned = set(_re.findall(r"(rk_esc_[a-z0-9_]+)\s*=", facts))
     produced = {name for name, spec in escalate.FIELD_ALLOWLIST.items()
                 if spec.get("status") == "produced"}
@@ -672,14 +665,21 @@ def test_no_silent_drift():
 
     # 3. the saved search reads what the compiler writes
     emitted = set(_re.findall(r"(rk_esc_[a-z0-9_]+)\s*=", escalate.to_spl([])))
+    expansion = searches.split("[Riskability AI - expand verdicts to findings]")[1].split("dispatch.earliest_time")[0]
+    score = macros.split("[riskability_score_inputs]")[1].split("iseval")[0]
+    rank = macros.split("[riskability_rank_priority]")[1].split("iseval")[0]
     for field in sorted(emitted):
-        check("the expansion search reads %s" % field, field in searches)
+        check("the expansion search reads %s" % field,
+              "`riskability_score_inputs`" in expansion and "`riskability_rank_priority`" in score and field in rank)
     # The replay search compiles the FULL rule set into its own field, so
     # that field must be written too, by the other generated macro.
     every = set(_re.findall(r"(rk_esc_[a-z0-9_]+)\s*=",
                             escalate.to_spl([], field="rk_esc_hits_all", every=True)))
-    for field in sorted(every):
-        check("the replay search reads %s" % field, field in searches)
+    # Replay compares the hit lists for all and enabled rules. It computes
+    # the proposed move independently, including rules that are switched off.
+    check("replay reads both hit lists",
+          "rk_esc_hits_all" in every and "rk_esc_hits_all" in searches
+          and "rk_esc_hits" in searches and "rk_would" in searches)
     check("the replay macro is defined",
           "[riskability_escalation_rules_all]" in macros)
 

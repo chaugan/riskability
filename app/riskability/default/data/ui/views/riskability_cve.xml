@@ -102,14 +102,25 @@
       <title>Find a vulnerability by product or phrase</title>
       <viz type="riskability.riskability_grid">
         <search>
+          <!-- Literal case-insensitive substring match using $q_tok|s$ and
+               split(), so quotes, spaces, regex metacharacters and SPL keywords
+               are always treated strictly as text values. -->
           <query>| inputlookup riskability_cvedetail_lookup
-| search products="*$q_tok$*" OR description="*$q_tok$*" OR cve_id="*$q_tok$*"
+| eval rk_q = lower(trim($q_tok|s$))
+| eval rk_p = lower(coalesce(products, "")),
+       rk_d = lower(coalesce(description, "")),
+       rk_c = lower(coalesce(cve_id, ""))
+| where rk_q != "" AND (
+    rk_p == rk_q OR rk_d == rk_q OR rk_c == rk_q OR
+    mvcount(split(rk_p, rk_q)) &gt; 1 OR
+    mvcount(split(rk_d, rk_q)) &gt; 1 OR
+    mvcount(split(rk_c, rk_q)) &gt; 1)
 | head 200
 | eval Product = mvindex(split(products, "
 "), 0)
 | lookup riskability_advisories_lookup cve_id OUTPUT severity, cvss_score, epss, kev_added
 | eval Severity = coalesce(severity, ""), CVSS = coalesce(cvss_score, ""),
-       "EPSS %" = if(isnotnull(epss), round(epss*100, 1), null()),
+       "EPSS %" = if(isnotnull(epss), round(tonumber(epss)*100, 1), null()),
        KEV = if(coalesce(kev_added, "")!="", "yes", "")
 | table cve_id, Product, Severity, CVSS, "EPSS %", KEV
 | rename cve_id AS CVE
@@ -117,11 +128,12 @@
         </search>
         <option name="riskability.riskability_grid.emptyText">Nothing in the CVE Program product names or descriptions matches this phrase. Try a product, a vendor or a phrase: "openssl", "Red Hat", "buffer overflow". This searches what the vulnerabilities are, not what your distribution happened to call the package. It needs a bundle built with the CVE Program source; without one, use the CVE box instead.</option>
         <drilldown>
+          <set token="form.cve_tok">$row.CVE$</set>
           <set token="cve_tok">$row.CVE$</set>
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <span>
             Click any row to load it into the page below. This searches the feed, not this fleet, which is the
             point: an encyclopaedia has to be able to tell you about something you do not run.
@@ -135,7 +147,7 @@
   <row>
     <panel>
       <html>
-        <div class="rk-status rk-note" style="margin:0 0 4px">
+        <div class="rk-status rk-note rk-help-note" style="margin:0 0 4px">
           <b>Nothing on this page is fetched from the internet.</b>
           <span>
             It is read from the bundle you imported, so it says what that bundle knew when it was
@@ -151,42 +163,48 @@
   <row>
     <panel>
       <title>CVSS base score</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
-          <query>| `riskability_cve_facts($cve_tok$)`
+          <query>| `riskability_cve_facts($cve_tok|s$)`
+| where trim($cve_tok|s$) != ""
 | stats max(cvss_score) AS rk_max, count AS rk_n
 | eval v = if(isnull(rk_max), "not scored", tostring(round(rk_max,1)))
 | where rk_n > 0
 | fields v</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="colorBy">value</option>
-        <option name="rangeColors">["0x53a051","0xf8be34","0xf1813f","0xdc4e41"]</option>
-        <option name="rangeValues">[4,7,9]</option>
-        <option name="useColors">1</option>
-        <option name="numberPrecision">0.0</option>
-        <option name="underLabel">worst CVSS of what matched</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">cvss</option>
+        <option name="riskability.riskability_chart.metricName">CVSS base score</option>
+        <option name="riskability.riskability_chart.valueLabel">worst CVSS of what matched</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">108</option>
+      </viz>
     </panel>
     <panel>
       <title>Modelled chance of exploitation</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
-          <query>| `riskability_cve_facts($cve_tok$)`
+          <query>| `riskability_cve_facts($cve_tok|s$)`
+| where trim($cve_tok|s$) != ""
 | stats max(epss) AS rk_max, count AS rk_n
 | eval v = if(isnull(rk_max), "unscored", tostring(round(rk_max*100,1)) . "%")
 | where rk_n > 0
 | fields v</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="underLabel">highest EPSS of what matched</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">epss</option>
+        <option name="riskability.riskability_chart.metricName">Modelled chance of exploitation</option>
+        <option name="riskability.riskability_chart.valueLabel">highest EPSS of what matched</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">108</option>
+      </viz>
     </panel>
     <panel>
       <title>Listed in CISA KEV</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
-          <query>| `riskability_cve_facts($cve_tok$)`
+          <query>| `riskability_cve_facts($cve_tok|s$)`
+| where trim($cve_tok|s$) != ""
 | stats count AS rk_n, count(eval(kev_added != "")) AS rk_kev
 | eval v = case(rk_n == 1 AND rk_kev == 1, "YES",
                 rk_n == 1, "not listed",
@@ -195,35 +213,36 @@
 | where rk_n > 0
 | fields v</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="colorBy">value</option>
-        <option name="useColors">1</option>
-        <option name="rangeColors">["0x53a051","0xdc4e41"]</option>
-        <option name="underLabel">known exploited, per CISA</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">kev</option>
+        <option name="riskability.riskability_chart.metricName">Listed in CISA KEV</option>
+        <option name="riskability.riskability_chart.valueLabel">known exploited, per CISA</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
     <panel>
       <title>Hosts here with it open</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
-          <query>| inputlookup riskability_findings_state_lookup where cve_id="$cve_tok$" AND status="open"
+          <query>| inputlookup riskability_findings_state_lookup where cve_id=$cve_tok|s$ AND status="open"
 | stats dc(hostname) AS v
-| where "$cve_tok$" != ""</query>
+| where trim($cve_tok|s$) != ""</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="colorBy">value</option>
-        <option name="useColors">1</option>
-        <option name="rangeColors">["0x53a051","0xdc4e41"]</option>
-        <option name="rangeValues">[0]</option>
-        <option name="underLabel">hosts reporting it open; zero is not "unaffected"</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">issues</option>
+        <option name="riskability.riskability_chart.metricName">Hosts here with it open</option>
+        <option name="riskability.riskability_chart.valueLabel">reporting it open. Zero leaves exposure unconfirmed.</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
   </row>
 
   <row>
     <panel>
       <html>
-        <div class="rk-status" style="margin:0 0 4px">
+        <div class="rk-status rk-help-note" style="margin:0 0 4px">
           <span>
             The four figures above summarise whatever the inputs matched, and everything below
             lists it. Name one CVE and they describe that one; use a wildcard such as
@@ -241,23 +260,25 @@
       <title>Matching hosts in this fleet</title>
       <viz type="riskability.riskability_grid">
         <search>
-          <query>| inputlookup riskability_findings_state_lookup where cve_id="$cve_tok$"
+          <query>| inputlookup riskability_findings_state_lookup where cve_id=$cve_tok|s$
+| where trim($cve_tok|s$) != ""
 | eval rk_key = if(match(coalesce(scope_id, ""), "^container:"),
       "container:" . substr(replace(scope_id, "^container:", ""), 1, 12), package)
 | lookup riskability_reach_lookup hostname, rk_key OUTPUT reach_class
 | eval Reach = coalesce(reach_class, "not assessed")
 | eval Accepted = if(accepted="1", "yes", "")
-| eval path = replace(path, "\\\\\\\\", "\\\\")
+| eval path = if(isnull(path) OR trim(path)="", "path unavailable", replace(path, "\\\\\\\\", "\\\\"))
+| eval scope = if(isnull(scope_id) OR scope_id="" OR scope_id="/", "host", scope_id)
 | table cve_id, hostname, package, last_version, fixed_version, path, scope, confidence, Reach, status, Accepted
 | rename cve_id AS CVE, hostname AS Host, package AS Package, last_version AS Installed,
-         fixed_version AS "Fixed in", path AS "Found at", scope AS Scope, confidence AS Confidence, status AS Status
+         fixed_version AS "Fixed in", path AS "Found at", scope AS Root, confidence AS Confidence, status AS Status
 | sort 500 CVE, Host, Package</query>
         </search>
         <option name="riskability.riskability_grid.drilldown">disabled</option>
         <option name="riskability.riskability_grid.emptyText">Nothing in this fleet matches this CVE. That means no host reports an affected package at an affected version. It does not mean immunity: Coverage lists what the feed cannot assess at all.</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <span>
             <b>Found at is where the collector found the package, in the collector's own words.</b>
             For a package a package manager owns it is the file. For a Windows product read
@@ -280,7 +301,8 @@
       <title>What the feed says these are</title>
       <viz type="riskability.riskability_grid">
         <search>
-          <query>| `riskability_cve_facts($cve_tok$)`
+          <query>| `riskability_cve_facts($cve_tok|s$)`
+| where trim($cve_tok|s$) != ""
 | lookup riskability_cvedetail_lookup cve_id OUTPUT products AS rk_products, description AS rk_desc, assigner AS rk_assigner, published AS rk_pub
 | eval Product = case(coalesce(rk_products,"") != "", replace(rk_products, "
 ", ", "),
@@ -303,7 +325,7 @@
         <option name="riskability.riskability_grid.emptyText">Name a CVE above, pick a row from the search results further down, or click any CVE id anywhere else in this app. Wildcards work: "CVE-2023-486*" lists every one that matches, one row each.</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <span>
             One row per vulnerability, never merged. The description falls back in turn: the CVE
             Program's own record, then CISA's wording if it is known exploited, then the longest
@@ -323,7 +345,8 @@
       <title>What CISA says, and by when</title>
       <viz type="riskability.riskability_grid">
         <search>
-          <query>| `riskability_cve_facts($cve_tok$)`
+          <query>| `riskability_cve_facts($cve_tok|s$)`
+| where trim($cve_tok|s$) != ""
 | where kev_added != ""
 | eval "Added" = kev_added
 | eval "Remediate by" = if(kev_due != "", kev_due, "no date given")
@@ -339,7 +362,7 @@
         <option name="riskability.riskability_grid.emptyText">Not in the CISA KEV catalogue, or no CVE is selected. Absence from the catalogue is not evidence that a vulnerability is unexploited; it means CISA has not observed and published exploitation of it.</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <span>
             The catalogue is the one source here that reports observation rather than modelling: an
             entry means exploitation was seen in the wild, not predicted. <b>Remediate by</b> is
@@ -356,7 +379,8 @@
       <title>What an attacker needs, from the CVSS vector</title>
       <viz type="riskability.riskability_grid">
         <search>
-          <query>| `riskability_cve_facts($cve_tok$)`
+          <query>| `riskability_cve_facts($cve_tok|s$)`
+| where trim($cve_tok|s$) != ""
 | `riskability_cvss_english`
 | table cve_id, Vector, Reach, Complexity, Privileges, "User interaction", Confidentiality, Integrity, Availability
 | rename cve_id AS CVE
@@ -366,7 +390,7 @@
         <option name="riskability.riskability_grid.emptyText">No CVSS vector for this CVE in the feed.</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <span>
             The vector spelled out, nothing more. It describes the vulnerability as published, not
             this fleet. Whether your copy answers a network address is a different question, and the
@@ -382,7 +406,8 @@
       <title>Weakness class, and the techniques mapped to it</title>
       <viz type="riskability.riskability_grid">
         <search>
-          <query>| `riskability_cve_facts($cve_tok$)`
+          <query>| `riskability_cve_facts($cve_tok|s$)`
+| where trim($cve_tok|s$) != ""
 | fields cve_id, cwes
 | mvexpand cwes
 | rename cwes AS cwe
@@ -405,7 +430,8 @@
       <title>Which versions fix what, across distributions</title>
       <viz type="riskability.riskability_chart">
         <search>
-          <query>| inputlookup riskability_ranges_lookup where cve_id="$cve_tok$"
+          <query>| inputlookup riskability_ranges_lookup where cve_id=$cve_tok|s$
+| where trim($cve_tok|s$) != ""
 | where fixed != ""
 | eval rk_pkg = replace(ecosystem . " " . package, "[|]", "_")
 | eval rk_fix = replace(package . " " . fixed . if(distro="", "", " (" . distro . ")"), "[|]", "_")
@@ -433,7 +459,7 @@
         <option name="height">560</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <span>
             Read left to right: the vulnerability, the package each ecosystem calls it, and the
             version that fixes it there. One CVE fans out across every packaging of it, which is
@@ -456,7 +482,8 @@
       <title>Affected packages and fixed versions</title>
       <viz type="riskability.riskability_grid">
         <search>
-          <query>| inputlookup riskability_ranges_lookup where cve_id="$cve_tok$"
+          <query>| inputlookup riskability_ranges_lookup where cve_id=$cve_tok|s$
+| where trim($cve_tok|s$) != ""
 | eval Introduced = if(introduced="", "any earlier version", introduced)
 | eval Fixed = case(fixed != "", fixed, last_affected != "", "no fix; last affected " . last_affected, 1=1, "no fix published")
 | eval Distribution = trim(distro . " " . distro_release)
@@ -468,7 +495,7 @@
         <option name="riskability.riskability_grid.emptyText">No affected ranges for this CVE in the bundle.</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <span>
             One CVE usually has several advisories: the upstream one, and one per distribution that
             shipped a fix. They disagree about version numbers on purpose, because each describes

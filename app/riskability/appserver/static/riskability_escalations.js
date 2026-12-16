@@ -29,22 +29,65 @@
                     headers: {"X-Splunk-Form-Key": csrf(), "X-Requested-With": "XMLHttpRequest"}};
         if (body) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
         return fetch(endpoint(), opts).then(function (r) {
-            return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || ("HTTP " + r.status)); return j; });
+            return r.text().then(function (text) {
+                var j = null;
+                var parsed = false;
+                if (text) {
+                    try {
+                        j = JSON.parse(text);
+                        parsed = j && typeof j === "object";
+                    } catch (e) {
+                        parsed = false;
+                    }
+                }
+                if (!r.ok) {
+                    if (r.status === 403) {
+                        throw new Error("Permission denied (HTTP 403). This page requires riskability_escalations_admin.");
+                    }
+                    throw new Error((parsed && j.error) ? j.error : ("HTTP " + r.status));
+                }
+                if (!parsed) {
+                    throw new Error("Unexpected non-JSON response from server (HTTP " + r.status + ").");
+                }
+                if (j.error) {
+                    throw new Error(j.error);
+                }
+                return j;
+            });
         });
     }
 
     var root = document.getElementById("riskability-escalation-rules");
     if (!root) return;
 
+    var pendingNotice = null;
+    var restoreRuleFocus = null;
+
+    function statusBox(kind, title, text) {
+        var box = el("div", "rk-status rk-status-live " + kind);
+        box.appendChild(el("b", null, title));
+        box.appendChild(el("span", null, text));
+        return box;
+    }
+
     function render(data) {
         root.textContent = "";
+
+        var noticeHost = el("div", "rk-esc-notice");
+        noticeHost.setAttribute("role", "status");
+        noticeHost.setAttribute("aria-live", "polite");
+        if (pendingNotice) {
+            noticeHost.appendChild(statusBox(pendingNotice.kind, pendingNotice.title, pendingNotice.text));
+            pendingNotice = null;
+        }
+        root.appendChild(noticeHost);
+
         if (!data.in_force) {
-            var warn = el("div", "rk-status rk-bad");
-            warn.appendChild(el("b", null, "The compiled rule set is not what the conf says."));
-            warn.appendChild(el("span", null, "Somebody changed riskability_escalations.conf "
+            root.appendChild(statusBox("rk-bad",
+                "The compiled rule set is not what the conf says.",
+                "Somebody changed riskability_escalations.conf "
                 + "without recompiling, so the evaluation search is running a stale set. "
                 + "Flipping any switch below recompiles it from the conf as it stands."));
-            root.appendChild(warn);
         }
         var problems = {};
         (data.problems || []).forEach(function (p) { problems[p.rule] = p; });
@@ -66,34 +109,67 @@
         var head = el("tr");
         ["Rule", "On", "Bump", "Condition", "Why it exists"].forEach(function (h) { head.appendChild(el("th", null, h)); });
         tbl.appendChild(head);
-        rows.forEach(function (r) {
+
+        var switches = [];
+        function setAllBusy(busy) {
+            switches.forEach(function (entry) {
+                if (entry.locked) { return; }
+                entry.btn.disabled = busy;
+            });
+        }
+
+        rows.forEach(function (r, idx) {
             var tr = el("tr");
             tr.appendChild(el("td", "rk-esc-name", r.name));
 
             var td = el("td");
             var problem = problems[r.name];
+            var locked = !!(problem && (problem.kind === "unproduced" || r.refused));
             var sw = el("button", "rk-esc-switch " + (r.enabled ? "is-on" : ""), r.enabled ? "on" : "off");
             sw.type = "button";
+            sw.dataset.rule = r.name;
             sw.setAttribute("role", "switch");
             sw.setAttribute("aria-checked", r.enabled ? "true" : "false");
-            if (problem && (problem.kind === "unproduced" || r.refused)) {
+            var swEntry = { btn: sw, locked: locked, rule: r.name };
+            switches.push(swEntry);
+
+            if (locked) {
                 sw.disabled = true;
                 sw.title = "Cannot be switched on: " + problem.detail;
+                sw.setAttribute("aria-label", r.name + " (cannot be switched on)");
             } else {
-                sw.title = (r.enabled ? "Switch off " : "Switch on ") + r.name;
+                var actionLabel = (r.enabled ? "Switch off " : "Switch on ") + r.name;
+                sw.title = actionLabel;
+                sw.setAttribute("aria-label", actionLabel);
                 sw.addEventListener("click", function () {
-                    sw.disabled = true; sw.textContent = "…";
-                    call("POST", {rule: r.name, enabled: !r.enabled}).then(load).catch(function (e) {
-                        sw.disabled = false; sw.textContent = r.enabled ? "on" : "off";
-                        var err = el("div", "rk-status rk-bad");
-                        err.appendChild(el("b", null, "Not changed."));
-                        err.appendChild(el("span", null, e.message));
-                        root.insertBefore(err, root.firstChild);
+                    var nextEnabled = !r.enabled;
+                    setAllBusy(true);
+                    sw.textContent = "\u2026";
+                    noticeHost.textContent = "";
+                    call("POST", {rule: r.name, enabled: nextEnabled}).then(function () {
+                        pendingNotice = {
+                            kind: "rk-good",
+                            title: "Saved.",
+                            text: "Rule " + r.name + " is now " + (nextEnabled ? "on" : "off") +
+                                " and the evaluation macro was recompiled."
+                        };
+                        restoreRuleFocus = r.name;
+                        return load();
+                    }).catch(function (e) {
+                        setAllBusy(false);
+                        sw.textContent = r.enabled ? "on" : "off";
+                        noticeHost.textContent = "";
+                        noticeHost.appendChild(statusBox("rk-bad", "Not changed.", e.message));
                     });
                 });
             }
             td.appendChild(sw);
-            if (problem) td.appendChild(el("div", "rk-dim rk-esc-problem", problem.detail));
+            if (problem) {
+                var probEl = el("div", "rk-dim rk-esc-problem", problem.detail);
+                probEl.id = "rk-esc-prob-" + idx;
+                sw.setAttribute("aria-describedby", probEl.id);
+                td.appendChild(probEl);
+            }
             tr.appendChild(td);
 
             tr.appendChild(el("td", "rk-num", r.bump));
@@ -102,15 +178,23 @@
             tbl.appendChild(tr);
         });
         root.appendChild(tbl);
+
+        if (restoreRuleFocus) {
+            var wanted = restoreRuleFocus;
+            restoreRuleFocus = null;
+            for (var i = 0; i < switches.length; i++) {
+                if (switches[i].rule === wanted && !switches[i].btn.disabled) {
+                    switches[i].btn.focus();
+                    break;
+                }
+            }
+        }
     }
 
     function load() {
         return call("GET").then(render).catch(function (e) {
             root.textContent = "";
-            var err = el("div", "rk-status rk-bad");
-            err.appendChild(el("b", null, "The escalation rules could not be read."));
-            err.appendChild(el("span", null, e.message));
-            root.appendChild(err);
+            root.appendChild(statusBox("rk-bad", "The escalation rules could not be read.", e.message));
         });
     }
     load();

@@ -13,12 +13,13 @@
  * mean it follows the browser rather than the account, so the same person on a
  * second machine starts with help on again, which for a default of "explain
  * yourself" is the right way round to be wrong.
- *
- * Deliberately not on the landing page, which is almost entirely explanation:
- * hiding it there would leave a page of headings.
  */
 (function () {
     "use strict";
+
+    // Restrict the shared shell to our own Simple XML dashboards. Splunk
+    // also includes application.css on unrelated pages such as Search.
+    document.documentElement.classList.add("rk-view");
 
     var KEY = "riskability.help";
     var OFF = "rk-help-off";
@@ -44,13 +45,15 @@
 
     function apply(state, button) {
         var on = state !== "off";
-        document.body.classList.toggle(OFF, !on);
+        if (document.body) {
+            document.body.classList.toggle(OFF, !on);
+        }
         if (button) {
             button.classList.toggle("is-on", on);
             button.setAttribute("aria-checked", on ? "true" : "false");
             button.title = on
-                ? "Hide the explanation under each panel"
-                : "Show the explanation under each panel";
+                ? "Hide explanatory panel notes (live warnings stay visible)"
+                : "Show explanatory panel notes";
         }
     }
 
@@ -117,6 +120,7 @@
     }
 
     function start() {
+        apply(readPref(), null);
         build();
         // Splunk renders rows after the document is ready, and a dashboard that
         // rebuilds its body would drop the button. Cheap to re-check.

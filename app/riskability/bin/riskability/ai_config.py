@@ -1413,22 +1413,20 @@ def tier_for_score(score) -> str:
     return "P4"
 
 
+def reusable_verdict(hit, signature, now):
+    """Renew on day six. Readers allow another day for a failed renewal."""
+    try:
+        age = now - float(hit["analysed_at"])
+        return bool(signature and hit.get("sig") == signature and 0 <= age < 6 * 86400)
+    except (TypeError, KeyError, ValueError):
+        return False
+
+
 def verdict_sig(cve: dict, salt: str) -> str:
     """Content signature of every input that may change a CVE's verdict.
 
-    Version 2: md5 of salt, CVE id, lowercased severity, KEV as 1/0, CVSS
-    band, EPSS band and advisory title, joined with "|". The identical
-    computation lives in savedsearches.conf as an SPL md5(), in the candidate
-    queue and the expansion searches. The two halves must agree byte for byte:
-    a divergence does not fail, it silently splits the cache into one half that
-    never gets read and one that never gets written, and nothing anywhere
-    reports it. That is why the normalisation here is exactly what SPL does and
-    nothing more, no trimming of stray whitespace and no clever coercion. A
-    tidying step that exists in only one of the two writers is the divergence.
-
-    Deliberately EXCLUDED: anything per-asset (exposure, version match,
-    criticality). Those are applied per finding by deterministic SPL after the
-    verdict, so they can never trigger model calls.
+    The shared riskability_score_inputs macro hashes the same context in
+    the same order. A change in the representative asset invalidates prose.
 
     The salt is passed in rather than derived here, and it is not optional.
     It carries the schema version and the model name, so swapping the model or
@@ -1467,5 +1465,10 @@ def verdict_sig(cve: dict, salt: str) -> str:
         # the finding's own title as fallback. A row that has neither is a row
         # the model was given no title for, and "" is the honest signature.
         str(cve.get("cve_description") or cve.get("title") or ""),
+        *(str(cve.get(k) or "") for k in (
+            "worst_asset", "affected_product", "process_version", "exposure_zone",
+            "version_match", "reach_class", "permitted_traffic", "process_path",
+            "listening_ports", "affected_version", "asset_criticality")),
+
     ])
     return hashlib.md5(basis.encode("utf-8")).hexdigest()

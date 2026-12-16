@@ -779,7 +779,17 @@ def main():
         cron, en, dis = field("cron_schedule"), field("enableSched"), field("disabled")
         parts = cron.split()
         if cron and en == "1" and dis != "1" and len(parts) >= 2 and parts[1] == "*":
-            hourly.append(int(parts[0]))
+            if parts[0].startswith("*/"):
+                hourly.extend(range(0, 60, int(parts[0][2:])))
+            else:
+                hourly.extend(int(m) for m in parts[0].split(","))
+    start_view = open(os.path.join(ROOT, "app/riskability/default/data/ui/views/riskability_start.xml")).read()
+    check("five-minute collector checks expand to all twelve dial positions",
+          "cron_schedule = */5 * * * *" in conf and
+          "mvrange(0,60,tonumber(substr(sched_min,3)))" in start_view and
+          "| mvexpand minute" in start_view)
+    check("backfill appears at each scheduled minute",
+          "cron_schedule = 12,27,42,57 * * * *" in conf and 'split(sched_min,",")' in start_view)
     collisions = sum(1 for m in set(hourly) if hourly.count(m) > 1)
     check("the app's own schedule really does collide, so this matters",
           collisions > 0, "minutes shared by more than one job: %d" % collisions)

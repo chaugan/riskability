@@ -172,7 +172,10 @@
         tonumber(late) = 1,
           "late against its own pattern, normally every " . tostring(round(median_gap/3600, 1)) . " h",
         1=1, "on its own schedule, normally every " . tostring(round(median_gap/3600, 1)) . " h")
-| eval collector = coalesce(swinv_version, "version not reported")
+| eval rk_source_head="live",rk_summary="summary"
+| lookup riskability_sourcehead_lookup _key AS rk_source_head OUTPUT generation AS rk_source_gen
+| lookup riskability_sourcecurrent_lookup generation AS rk_source_gen evidence_kind AS rk_summary hostname OUTPUT provenance AS rk_providers display_name AS rk_name
+| eval collector=coalesce(rk_providers,swinv_version,"version not reported")
       . if(isnull(scan_profile) OR scan_profile="", ", scan profile not declared",
            if(full_scan="True" OR full_scan="true", ", full scan", ", partial scan"))
 | eval soft_at = coalesce(digest_changed_at, scanned_at)
@@ -270,7 +273,7 @@
   <row>
     <panel>
       <html>
-        <div class="rk-status rk-note">
+        <div class="rk-status rk-note rk-help-note">
           <b>Four different clocks, and nothing below is fresher than the oldest of them.</b>
           <span>
             <b>Last contact</b> is the collector running at all. <b>Software last changed</b>
@@ -362,7 +365,7 @@
         </format>
       </table>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>This says what has been measured, not whether the host is safe.</b>
           <span>
             A row reading <b>not assessed</b> is a gap in what we looked at, never a clean
@@ -399,7 +402,7 @@
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Colour is what to do, not how much there is.</b>
           <span>
             Position is exploitability against reachability, not importance. The
@@ -439,7 +442,7 @@
         <option name="height">520</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Ordered, not scored.</b>
           <span>
             What to do first, then whether the world is exploiting it, then whether this copy
@@ -505,7 +508,7 @@
         <option name="height">460</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>What the host is configured to run, not a flaw in it.</b>
           <span>
             <b>Weaknesses flagged</b> is swinv's own count, carried through and never
@@ -528,10 +531,27 @@
       <title>What answers the network</title>
       <viz type="riskability.riskability_grid">
         <search>
+          <!-- Canonical listener reach labels matching Exposure/reachability
+               and explicit reach-rank ordering (wildcard > specific > link-local >
+               loopback > unknown) rather than alphabetical string sorting. -->
           <query>| inputlookup riskability_exposure_lookup where (hostname=$hostname|s$)
-| eval where = case(bind_scope="any", "any address", bind_scope="one", "one address",
-                    bind_scope="loopback", "loopback only", 1=1, coalesce(bind_scope, "not stated"))
-| sort 5000 bind_scope, port
+| eval rk_bs = lower(trim(coalesce(bind_scope, "")))
+| eval where = case(
+    rk_bs IN ("wildcard", "any"), "answers any address",
+    rk_bs IN ("specific", "one"), "answers one address",
+    rk_bs IN ("link-local", "link_local"), "link-local only",
+    rk_bs == "loopback", "loopback only",
+    rk_bs == "", "not stated",
+    1=1, bind_scope)
+| eval reach_rank = case(
+    rk_bs IN ("wildcard", "any"), 4,
+    rk_bs IN ("specific", "one"), 3,
+    rk_bs IN ("link-local", "link_local"), 2,
+    rk_bs == "loopback", 1,
+    1=1, 0)
+| eval rk_port_num = coalesce(tonumber(port), 0)
+| eval container = coalesce(container_name, container_id, "")
+| sort 5000 - reach_rank, rk_port_num, protocol
 | table port, protocol, address, where, executable, unit, container
 | rename port AS "Port", protocol AS "Protocol", address AS "Bound to", where AS "Reach",
          executable AS "Process", unit AS "Service", container AS "Container"</query>
@@ -541,7 +561,7 @@
         <option name="height">400</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>An empty table here has two meanings and the ledger tells them apart.</b>
           <span>
             Measured and nothing listening is a result. Never measured is a gap. This panel
@@ -582,7 +602,7 @@
         </div>
       </html>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Empty here means not assessed, and that is three different things.</b>
           <span>
             This panel is Windows only: Riskability compares components against CVE data and
@@ -636,7 +656,7 @@
         <option name="riskability.riskability_grid.emptyText">Nothing installed here is past the end of its supported release, as far as the lifecycle data in the imported bundle can tell. That data covers a minority of any inventory, so this is not a statement that everything on this host is supported. The Coverage page lists what it cannot speak to.</option>
       </viz>
       <html>
-        <div class="rk-status rk-note">
+        <div class="rk-status rk-note rk-help-note">
           <b>Who ships the copy decides whether it is really unsupported.</b>
           <span>
             <b>No supported release</b> means nobody upstream is fixing it and nobody else has
@@ -683,7 +703,7 @@
         <option name="height">360</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Every installed instance on this host is in exactly one of these four states.</b>
           <span>
             The circle sums to installed instances, not distinct package names, which is a

@@ -31,8 +31,9 @@
        Each filter still needs an "everything" value, because a search token
        cannot be conditional: the panels are malformed until the token exists. -->
   <init>
-    <set token="sev_filter">sev=*</set>
-    <set token="eco_filter">ecosystem=*</set>
+    <set token="sev_tok">*</set>
+    <set token="eco_tok">*</set>
+    <set token="root_tok">*</set>
     <set token="host_drill_label"></set>
     <set token="host_note"></set>
   </init>
@@ -81,15 +82,16 @@
                the page and its own control disagree about what is shown. -->
           <set token="form.hostname">$row.Host$</set>
           <set token="hostname">$row.Host$</set>
-          <set token="sev_filter">sev=*</set>
-          <set token="eco_filter">ecosystem=*</set>
+          <set token="sev_tok">*</set>
+          <set token="eco_tok">*</set>
+          <set token="root_tok">*</set>
           <set token="host_drill_label"></set>
           <set token="host_note"></set>
           <unset token="host_any_filter"></unset>
         </drilldown>
       </viz>
         <html>
-          <div class="rk-status rk-warn" style="margin:8px 0 0">
+          <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
             <b>These are the last snapshot, not a live count.</b>
             <span>
               Every number stays as the host last reported it, so a machine that stopped reporting
@@ -109,8 +111,11 @@
       <title>Components by ecosystem</title>
       <viz type="riskability.riskability_chart">
         <search>
+          <!-- Exclude BOTH reserved hostnames (__meta and __fleet__) so "All hosts"
+               sums individual hosts once instead of double-counting with the
+               synthetic fleet aggregate, while a single host still returns its own. -->
           <query>| inputlookup riskability_hostecostate_lookup
-| where hostname!="__meta"
+| where hostname!="__meta" AND hostname!="__fleet__"
 | search hostname=$hostname|s$
 | stats sum(components) AS components BY type
 | sort 50000 - components | head 25</query>
@@ -123,14 +128,11 @@
         <option name="riskability.riskability_chart.emptyText">No inventory reported. Nothing here can be assessed.</option>
         <option name="height">360</option>
         <drilldown>
-          <!-- Reset the severity filter as well as setting this one. Each chart
-               owns one filter and they share one label, so clicking here after
-               clicking there left both applied while the chip named only the
-               newer. The table then went empty and read as "this ecosystem has
-               no findings", which on a vulnerability dashboard is the wrong
-               answer told convincingly. One click, one filter. -->
-          <set token="eco_filter">ecosystem="$row.type$"</set>
-          <set token="sev_filter">sev=*</set>
+          <!-- Reset root and severity when picking an ecosystem. Bare values
+               only (escaped via |s in SPL), never raw SPL fragments. -->
+          <set token="eco_tok">$row.type$</set>
+          <set token="sev_tok">*</set>
+          <set token="root_tok">*</set>
           <set token="host_drill_label">- $row.type$</set>
           <set token="host_note">$row.type$</set>
           <set token="host_any_filter">1</set>
@@ -143,7 +145,7 @@
         <search>
           <query>| `riskability_open_findings_for($hostname|s$)`
 | where confidence!="informational"
-| eval root = if(scope_id!="", scope_id, "host")
+| eval root = if(isnull(scope_id) OR scope_id="" OR scope_id="/", "host", scope_id)
 | eval sev = coalesce(severity, "unrated")
 | stats dc(cve_id) AS cves BY root, sev
 | eventstats sum(cves) AS rk_root_total BY root
@@ -164,10 +166,11 @@
              count grows without limit and the chart becomes a thousand
              one-pixel bars. The roll-up bar names how many it stands for. -->
         <drilldown>
-          <set token="sev_filter">sev="$row.sev$"</set>
-          <set token="eco_filter">ecosystem=*</set>
-          <set token="host_drill_label">- $row.sev$ severity</set>
-          <set token="host_note">$row.sev$ severity</set>
+          <set token="root_tok">$row.root$</set>
+          <set token="sev_tok">$row.sev$</set>
+          <set token="eco_tok">*</set>
+          <set token="host_drill_label">- $row.root$, $row.sev$ severity</set>
+          <set token="host_note">$row.root$, $row.sev$ severity</set>
           <set token="host_any_filter">1</set>
         </drilldown>
       </viz>
@@ -190,8 +193,9 @@
         <option name="riskability.riskability_chart.emptyText">No open findings for this host, or it has not reported recently - check its last scan above.</option>
         <option name="height">380</option>
         <drilldown>
-          <set token="sev_filter">sev="$row.sev$"</set>
-          <set token="eco_filter">ecosystem="$row.ecosystem$"</set>
+          <set token="sev_tok">$row.sev$</set>
+          <set token="eco_tok">$row.ecosystem$</set>
+          <set token="root_tok">*</set>
           <set token="host_drill_label">- $row.sev$ severity in $row.ecosystem$</set>
           <set token="host_note">$row.sev$ severity in $row.ecosystem$</set>
           <set token="host_any_filter">1</set>
@@ -211,7 +215,7 @@
       <html depends="$host_any_filter$">
         <div class="rk-drill-bar">
           <span class="rk-drill-state">Filtered by $host_drill_label$</span>
-          <a class="rk-drill-clear" href="riskability_hosts?form.hostname=$hostname$">Clear</a>
+          <a class="rk-drill-clear" href="riskability_hosts?form.hostname=$hostname|u$">Clear</a>
         </div>
       </html>
       <viz type="riskability.riskability_grid">
@@ -219,11 +223,23 @@
           <query>| `riskability_open_findings_for($hostname|s$)`
 | where confidence!="informational"
 | eval sev = coalesce(severity, "unrated")
-| search $sev_filter$ $eco_filter$
-| eval root = if(scope_id!="", scope_id, "host")
-| eval installed_version = last_version
-| table cve_id, package, ecosystem, installed_version, fixed_version, root, confidence, epss, title
-| sort 50000 - epss</query>
+| eval root = if(isnull(scope_id) OR scope_id="" OR scope_id="/", "host", scope_id)
+| eventstats dc(cve_id) AS rk_root_total BY root
+| sort 50000 - rk_root_total, root
+| streamstats dc(root) AS rk_root_rank
+| eval rk_root_want = trim($root_tok|s$)
+| where rk_root_want == "*" OR rk_root_want == "" OR (match(rk_root_want, "^\d+ more roots$") AND rk_root_rank &gt; 12) OR root == rk_root_want
+| search sev=$sev_tok|s$ ecosystem=$eco_tok|s$
+| eval installed_version = coalesce(last_version, current_version, "version unavailable")
+| eval cve_display = if(isnull(cve_id) OR trim(cve_id)="", "identifier unavailable", cve_id)
+| eval epss_pct = if(isnotnull(epss) AND epss!="", round(tonumber(epss) * 100, 1), null())
+| eval rk_epss_sort = coalesce(epss_pct, -1)
+| sort 50000 - rk_epss_sort
+| table cve_display, package, ecosystem, installed_version, fixed_version, root, confidence, epss_pct, title
+| rename cve_display AS "CVE", package AS "Package", ecosystem AS "Ecosystem",
+         installed_version AS "Installed", fixed_version AS "Fixed in",
+         root AS "Root", confidence AS "Confidence", epss_pct AS "EPSS %",
+         title AS "Summary"</query>
         </search>
         <option name="riskability.riskability_grid.drilldown">disabled</option>
         <option name="riskability.riskability_grid.emptyText">No open findings, or nothing has reported recently.</option>

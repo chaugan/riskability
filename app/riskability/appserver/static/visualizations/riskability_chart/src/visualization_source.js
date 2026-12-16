@@ -62,9 +62,9 @@ echarts.use([
  * file to keep in step.
  */
 var DARK = {
-    text: '#f2f4f5',
-    muted: '#9aa4ae',
-    axis: '#33383f',
+    text: '#f2f4f6',
+    muted: '#b1bbc4',
+    axis: '#414952',
     tooltipBg: '#1a1d21',
 };
 var LIGHT = {
@@ -128,9 +128,19 @@ function magnitudeBand(v) {
  *              how likely
  */
 function colorMode(config) {
-    var m = String(config.colorScale || 'magnitude').toLowerCase();
-    return (m === 'category' || m === 'epss') ? m : 'magnitude';
+    var m = String((config && config.colorScale) || 'magnitude').toLowerCase();
+    return (m === 'category' || m === 'epss' || m === 'severity' ||
+            m === 'neutral' || m === 'confidence') ? m : 'magnitude';
 }
+
+/* Evidence-strength palette for Confidence. Deliberately separate from severity
+   reds so "high confidence" reads as strong package-record evidence rather than
+   high vulnerability severity. */
+var CONFIDENCE_COLOR = {
+    high: '#4a9fd8',
+    low: '#8f9aa6',
+    informational: '#6d7a88',
+};
 
 /* The row cap Splunk applies to results handed to a visualization. A result
  * set that lands exactly on it has almost certainly been truncated, and a
@@ -234,6 +244,7 @@ function num(v) {
  * A drilldown that reports "category" is useless to a dashboard; one that
  * reports "technique_name" can set a token. */
 var CLICK_FIELDS = {
+    metric: ['value'],
     treemap: ['label'],
     donut: ['label'],
     bar: ['label'],
@@ -552,8 +563,32 @@ function epssBand(v) {
     return { color: '#3f7d7a', label: 'under 1%' };
 }
 
+function boxplotColorMode(config) {
+    var raw = String((config && config.colorScale) || '').trim().toLowerCase();
+    if (raw === 'epss' || raw === 'severity' || raw === 'neutral') { return raw; }
+    var lbl = String((config && config.valueLabel) || '');
+    return /epss/i.test(lbl) ? 'epss' : 'neutral';
+}
+
+function formatBoxplotValue(val, mode, unit, isFractionEpss) {
+    if (val === null || val === undefined || isNaN(Number(val))) { return ''; }
+    var n = Number(val);
+    if (mode === 'epss' && isFractionEpss) {
+        return (Math.round(n * 1000) / 10) + '%';
+    }
+    if (unit === '%') {
+        return (Math.round(n * 10) / 10) + '%';
+    }
+    var rounded = Math.round(n * 10) / 10;
+    return unit ? (rounded + ' ' + unit) : String(rounded);
+}
+
 function buildBoxplot(rows, t, config) {
-    var cats = [], data = [];
+    var mode = boxplotColorMode(config);
+    var unit = String((config && config.valueUnit) || '').trim();
+    if (!unit && mode === 'epss') { unit = '%'; }
+    if (!unit && /\bdays?\b/i.test(String((config && config.valueLabel) || ''))) { unit = 'days'; }
+    var cats = [], data = [], maxVal = 0;
     for (var i = 0; i < rows.length; i++) {
         var c = String(rows[i][0] || '');
         var lo = num(rows[i][1]), q1 = num(rows[i][2]), med = num(rows[i][3]),
@@ -561,23 +596,29 @@ function buildBoxplot(rows, t, config) {
         if (!c || lo === null || q1 === null || med === null || q3 === null || hi === null) {
             continue;
         }
+        if (hi > maxVal) { maxVal = hi; }
         cats.push(c);
-        // Coloured by the WHISKER TOP, not the median: the question a reader
-        // brings to this panel is "does anything behind this technique look
-        // likely to be exploited", and that is the worst CVE in the group. The
-        // box still shows whether the group as a whole is hot or whether it is
-        // one outlier.
-        var band = epssBand(hi);
+        var color;
+        if (mode === 'epss') {
+            // EPSS scale (0..1) uses FIRST's absolute bands by whisker top.
+            var score = hi > 1 ? (hi / 100) : hi;
+            color = epssBand(score).color;
+        } else if (mode === 'severity') {
+            color = categoryColor(c, '#4a7fa5');
+        } else {
+            color = '#4a7fa5';
+        }
         data.push({
             value: [lo, q1, med, q3, hi],
             itemStyle: {
-                color: band.color + '33',
-                borderColor: band.color,
+                color: color + '33',
+                borderColor: color,
                 borderWidth: 1.5,
             },
         });
     }
     if (!data.length) { return null; }
+    var isFractionEpss = (mode === 'epss' && maxVal <= 1);
     return {
         animation: false,
         tooltip: {
@@ -587,12 +628,19 @@ function buildBoxplot(rows, t, config) {
                 // p.value carries the category at index 0, so the five numbers
                 // start at 1.
                 var v = p.value;
-                var band = epssBand(v[5]);
-                return '<b>' + escapeHtml(p.name) + '</b><br/>' +
-                    '<span style="color:' + band.color + '">most likely: ' +
-                    band.label + '</span><br/>' +
-                    'max ' + v[5] + '<br/>q3 ' + v[4] + '<br/>median ' + v[3] +
-                    '<br/>q1 ' + v[2] + '<br/>min ' + v[1];
+                var head = '<b>' + escapeHtml(p.name) + '</b><br/>';
+                if (mode === 'epss') {
+                    var score = Number(v[5]) > 1 ? (Number(v[5]) / 100) : Number(v[5]);
+                    var band = epssBand(score);
+                    head += '<span style="color:' + band.color + '">most likely: ' +
+                        band.label + '</span><br/>';
+                }
+                return head +
+                    'max ' + escapeHtml(formatBoxplotValue(v[5], mode, unit, isFractionEpss)) +
+                    '<br/>q3 ' + escapeHtml(formatBoxplotValue(v[4], mode, unit, isFractionEpss)) +
+                    '<br/>median ' + escapeHtml(formatBoxplotValue(v[3], mode, unit, isFractionEpss)) +
+                    '<br/>q1 ' + escapeHtml(formatBoxplotValue(v[2], mode, unit, isFractionEpss)) +
+                    '<br/>min ' + escapeHtml(formatBoxplotValue(v[1], mode, unit, isFractionEpss));
             },
         },
         // containLabel lets ECharts measure the rotated labels and reserve
@@ -610,13 +658,20 @@ function buildBoxplot(rows, t, config) {
             axisLine: { lineStyle: { color: t.axis } },
         },
         yAxis: {
-            type: 'value', name: config.valueLabel || '',
+            type: 'value', name: config.valueLabel || (unit || ''),
             // nameLocation end + a gap keeps the axis title inside the canvas;
             // at the default it sits on the very top pixel row and clips.
             nameLocation: 'end',
             nameGap: 16,
             nameTextStyle: { color: t.muted, align: 'left' },
-            axisLabel: { color: t.muted, fontSize: 10 },
+            axisLabel: {
+                color: t.muted, fontSize: 10,
+                formatter: function (v) {
+                    if (isFractionEpss) { return Math.round(Number(v) * 100) + '%'; }
+                    if (unit === '%') { return v + '%'; }
+                    return unit ? (v + ' ' + unit) : String(v);
+                },
+            },
             splitLine: { lineStyle: { color: t.axis } },
         },
         series: [{
@@ -1052,10 +1107,14 @@ function stacked(rows, t, config, horizontal) {
         byName[sname][c] = (byName[sname][c] || 0) + v;
     }
     if (!cats.length) { return null; }
+    var useConf = String((config && config.colorScale) || '').toLowerCase() === 'confidence';
     var series = seriesNames.map(function (sname, i) {
+        var col = useConf
+            ? (CONFIDENCE_COLOR[String(sname).toLowerCase()] || IDENTITY_PALETTE[i % IDENTITY_PALETTE.length])
+            : categoryColor(sname, RAMP[i % RAMP.length]);
         return {
             name: sname, type: 'bar', stack: 'total',
-            itemStyle: { color: categoryColor(sname, RAMP[i % RAMP.length]) },
+            itemStyle: { color: col },
             emphasis: { focus: 'series' },
             data: cats.map(function (c) { return byName[sname][c] || 0; }),
         };
@@ -1454,6 +1513,9 @@ var CHAIN_KIND = {
     'package-unknown': { layer: 3, color: '#6b5a2a', dashed: true },
     'cve':             { layer: 4, color: '#708794' },
     'cve-kev':         { layer: 4, color: '#a4302a' },
+    // Grouped summary node ("N more in <package>"). Dashed so it reads as a
+    // roll-up rather than a single CVE id, with its own group drilldown action.
+    'cve-group':       { layer: 4, color: '#5c6773', dashed: true },
 };
 var CHAIN_LAYERS = ['network edge', 'listening process', 'container', 'package', 'CVE'];
 
@@ -1781,8 +1843,10 @@ function buildChainGraph(rows, t, config) {
                 }
                 var mark = p.data && p.data.rkMark === 'reach'
                     ? ' &#183; <b>reachable from an entry point on open CVEs alone</b>' : '';
+                var grp = p.data && p.data.rkKind === 'cve-group'
+                    ? ' &#183; click to list all findings for this package' : '';
                 return '<b>' + escapeHtml(chainNodeLabel(p.name)) + '</b> &#183; ' +
-                    escapeHtml(LAYERS[p.value[0]] || 'unclassified') + mark;
+                    escapeHtml(LAYERS[p.value[0]] || 'unclassified') + mark + grp;
             },
         },
         grid: { left: 18, right: 176, top: 46, bottom: 16, containLabel: false },
@@ -1816,6 +1880,42 @@ function buildChainGraph(rows, t, config) {
             links: linkData,
         }],
     };
+}
+
+/* A headline uses the search's first value, including a literal zero. Never
+ * coerce blanks or textual CVE results into a numeric score. Only CVSS and
+ * EPSS have a fixed denominator suitable for a magnitude bar. */
+function metricValue(raw, scale) {
+    var text = raw == null ? '' : String(raw).trim();
+    var numeric = /^-?\d+(?:\.\d+)?$/.test(text);
+    var n = numeric ? Number(text) : null;
+    var tone = 'plain', share = null;
+    if (numeric) {
+        text = n.toLocaleString(undefined, {
+            minimumFractionDigits: scale === 'cvss' ? 1 : 0,
+            maximumFractionDigits: 1,
+        });
+        if (scale === 'cvss' && n >= 0 && n <= 10) {
+            tone = n >= 9 ? 'danger' : n >= 7 ? 'high' : n >= 4 ? 'warning' : 'good';
+            share = n * 10;
+        } else if (scale === 'feed') {
+            tone = n > 30 ? 'danger' : n > 7 ? 'warning' : 'good';
+        } else if (scale === 'issues') {
+            tone = n > 0 ? 'danger' : 'good';
+        } else if (scale === 'unknown') {
+            tone = n > 0 ? 'warning' : 'good';
+        } else if (scale === 'review' && n > 0) {
+            tone = 'warning';
+        } else if (scale === 'mitigated' && n > 0) {
+            tone = 'good';
+        }
+    } else if (scale === 'epss' && /^\d+(\.\d+)?%$/.test(text)) {
+        var pct = parseFloat(text);
+        if (pct <= 100) { share = pct; }
+    } else if (scale === 'kev' && /^(YES|[1-9]\d* of \d+)$/.test(text)) {
+        tone = 'danger';
+    }
+    return { label: text || 'Unavailable', missing: !text, tone: tone, share: share };
 }
 
 var BUILDERS = {
@@ -1854,7 +1954,8 @@ export default SplunkVisualizationBase.extend({
             this._ro = new window.ResizeObserver(function () {
                 if (self.chart) { self.chart.resize(); }
             });
-            this._ro.observe(this.el);
+            // Observe the canvas host once mounted. Opening the data table
+            // changes its height even when the Splunk panel stays fixed.
         }
         liveCharts.push(this);
     },
@@ -1893,6 +1994,7 @@ export default SplunkVisualizationBase.extend({
     },
 
     _clear: function () {
+        if (this._ro) { this._ro.disconnect(); }
         while (this.el.firstChild) { this.el.removeChild(this.el.firstChild); }
     },
 
@@ -1902,6 +2004,40 @@ export default SplunkVisualizationBase.extend({
             // resize handler.
             this.chart.dispose();
             this.chart = null;
+        }
+    },
+
+    _renderMetric: function (data, config) {
+        this._disposeChart();
+        this._clear();
+        var raw = data.rows[0] && data.rows[0][0];
+        var metric = metricValue(raw, this._opt(config, 'metricScale'));
+        var caption = this._opt(config, 'valueLabel') || '';
+        var clickable = !metric.missing && this._opt(config, 'drilldown') === 'enabled';
+        var value = document.createElement(clickable ? 'button' : 'strong');
+        value.className = 'rk-number rk-number-' + metric.tone;
+        value.textContent = metric.label;
+        if (clickable) {
+            value.type = 'button';
+            value.setAttribute('aria-label', (this._opt(config, 'metricName') || caption || 'Value') + ', ' + metric.label);
+            var self = this;
+            value.addEventListener('click', function (event) {
+                self._emitDrilldown('metric', data.fields, [raw], event);
+            });
+        }
+        this.el.appendChild(value);
+        var note = document.createElement('span');
+        note.className = 'rk-number-note';
+        note.textContent = caption;
+        this.el.appendChild(note);
+        if (metric.share !== null) {
+            var track = document.createElement('span');
+            track.className = 'rk-number-track rk-number-' + metric.tone;
+            track.setAttribute('aria-hidden', 'true');
+            var bar = document.createElement('span');
+            bar.style.width = metric.share + '%';
+            track.appendChild(bar);
+            this.el.appendChild(track);
         }
     },
 
@@ -1919,6 +2055,12 @@ export default SplunkVisualizationBase.extend({
         (this._grown || []).forEach(function (n) { n.style.minHeight = ''; });
         this._grown = [];
 
+        this.el.classList.toggle('rk-metric', chartType === 'metric');
+        if (chartType === 'metric') {
+            this._data = this._config = null;
+            this._renderMetric(data, config);
+            return;
+        }
         var builder = BUILDERS[chartType];
         if (!builder) {
             this._message('bad', 'Unknown chart type "' + chartType + '"',
@@ -1948,6 +2090,7 @@ export default SplunkVisualizationBase.extend({
         try {
             option = builder(rows, theme(), {
                 valueLabel: this._opt(config, 'valueLabel'),
+                valueUnit: this._opt(config, 'valueUnit'),
                 // How this panel wants its values coloured. Absolute magnitude
                 // unless it names something better. See colorMode.
                 colorScale: this._opt(config, 'colorScale'),
@@ -2001,6 +2144,9 @@ export default SplunkVisualizationBase.extend({
 
         var host = document.createElement('div');
         host.className = 'rk-viz-canvas';
+        host.setAttribute('role', 'img');
+        host.setAttribute('aria-label', chartType + ' chart with ' +
+            ((this._data && this._data.rows) ? this._data.rows.length : 0) + ' data rows');
 
         // A builder may need more room than the panel was given. Only the chain
         // graph does today, and only when a column is denser than the panel can
@@ -2032,7 +2178,8 @@ export default SplunkVisualizationBase.extend({
             // min-height wins over height on the same element.
             var node = this.el;
             for (var up = 0; node && up < 6; up++) {
-                node.style.minHeight = px;
+                // Allow space for the keyboard-accessible data toolbar.
+                node.style.minHeight = (Math.round(wantHeight) + 44) + 'px';
                 this._grown.push(node);
                 var cls = ' ' + (node.className || '') + ' ';
                 if (cls.indexOf('panel-body') > -1 || cls.indexOf('dashboard-cell') > -1) {
@@ -2056,6 +2203,7 @@ export default SplunkVisualizationBase.extend({
         }
 
         this.el.appendChild(host);
+        if (this._ro) { this._ro.observe(host); }
 
         try {
             this.chart = echarts.init(host, null, { renderer: 'canvas' });
@@ -2072,6 +2220,10 @@ export default SplunkVisualizationBase.extend({
         // which names neither the chart nor the cause.
         // Kept for the print stand-in, which draws the same option again as
         // vector SVG.
+        // Match the surrounding Splunk typography in canvas and SVG output.
+        option.textStyle = Object.assign({
+            fontFamily: window.getComputedStyle(this.el).fontFamily,
+        }, option.textStyle);
         this._lastOption = option;
         try {
             this.chart.setOption(option, { notMerge: true });
@@ -2085,39 +2237,33 @@ export default SplunkVisualizationBase.extend({
         // drilldown is switched off.
         if (chartType === 'chaingraph') { this._wireChainHover(option); }
 
-        // Clicking a chart reports what was clicked, using the search's own
-        // field names. A treemap tile of a package is only useful if the
-        // dashboard can then ask for that package.
         var self = this;
-        if (String(this._opt(this._config || {}, 'drilldown') || 'enabled') === 'disabled') {
+        var drillable = String(this._opt(this._config || {}, 'drilldown') || 'enabled') !== 'disabled';
+        // Keyboard- and screen-reader-accessible equivalent table & actions.
+        // Rendered outside the canvas so keyboard users and screen readers can
+        // inspect every data point and trigger the exact same drilldowns
+        // without relying on canvas clicks.
+        this._renderAccessibleTable(chartType, fields, (this._data && this._data.rows) || [], option, drillable);
+
+        if (!drillable) {
             return;
         }
-        var names = (CLICK_FIELDS[chartType] || []);
         this.chart.on('click', function (params) {
             var values = [];
             if ((chartType === 'heatmap' || chartType === 'prioritymatrix') &&
                     params.value) {
-                // Heatmap data is [xIndex, yIndex, value], so the labels have
-                // to come back out of the axis rather than off the point.
                 var opt = self.chart.getOption();
                 values = [
                     (opt.xAxis[0].data || [])[params.value[0]],
                     (opt.yAxis[0].data || [])[params.value[1]],
                 ];
             } else if (chartType === 'kevbridge' && params.value) {
-                // Same cell shape, but this contract leads with the technique,
-                // which is the Y axis here, so the pair comes back (y, x).
                 var kopt = self.chart.getOption();
                 values = [
                     (kopt.yAxis[0].data || [])[params.value[1]],
                     (kopt.xAxis[0].data || [])[params.value[0]],
                 ];
             } else if (chartType === 'chaingraph') {
-                // A graph node's name carries its layer, so that a container
-                // and a package sharing a name stay separate. The dashboard
-                // wants the name back without it.
-                // An edge that names its own point (a route's jump names the
-                // ports it landed on) reports that; otherwise its target.
                 values = params.dataType === 'edge'
                     ? (params.data.rkPoint
                         ? [params.data.rkPoint, params.data.rkPointKind || params.data.targetKind]
@@ -2127,36 +2273,173 @@ export default SplunkVisualizationBase.extend({
                 values = params.dataType === 'edge'
                     ? [params.data.source, params.data.target]
                     : [params.name];
-            } else if (names.length > 1) {
+            } else if ((CLICK_FIELDS[chartType] || []).length > 1) {
                 values = [params.name, params.seriesName];
             } else {
                 values = [params.name];
             }
 
-            var payload = {};
-            names.forEach(function (slot, i) {
-                // The chain graph's click values are a node and its kind, which
-                // are not columns 1 and 2 of its contract -- reporting them
-                // under the source/source_kind headers would name them wrongly.
-                var col = (chartType === 'chaingraph' || !(fields && fields[i]))
-                    ? slot : fields[i].name;
-                if (values[i] === undefined) { return; }
-                // Both spellings, for the same reason the grid emits both:
-                // Splunk resolves $row.<field>$ from the bare name.
-                payload[col] = values[i];
-                payload['row.' + col] = values[i];
-            });
-            payload['click.name'] = chartType === 'chaingraph' ? 'node'
-                : ((fields && fields[0]) ? fields[0].name : 'label');
-            payload['click.value'] = values[0];
-            payload.name = payload['click.name'];
-            payload.value = payload['click.value'];
-
-            self.drilldown({
-                action: SplunkVisualizationBase.FIELD_VALUE_DRILLDOWN,
-                data: payload,
-            }, params.event && params.event.event);
+            self._emitDrilldown(chartType, fields, values, params.event && params.event.event);
         });
+    },
+
+    _emitDrilldown: function (chartType, fields, values, domEvent) {
+        var names = (CLICK_FIELDS[chartType] || []);
+        var payload = {};
+        names.forEach(function (slot, i) {
+            var col = (chartType === 'chaingraph' || !(fields && fields[i]))
+                ? slot : fields[i].name;
+            if (values[i] === undefined) { return; }
+            payload[col] = values[i];
+            payload['row.' + col] = values[i];
+        });
+        payload['click.name'] = chartType === 'chaingraph' ? 'node'
+            : ((fields && fields[0]) ? fields[0].name : 'label');
+        payload['click.value'] = values[0];
+        payload.name = payload['click.name'];
+        payload.value = payload['click.value'];
+
+        this.drilldown({
+            action: SplunkVisualizationBase.FIELD_VALUE_DRILLDOWN,
+            data: payload,
+        }, domEvent);
+    },
+
+    /* Build a collapsible keyboard-accessible data table & action list for any
+     * chart. Every actionable item invokes _emitDrilldown with the exact same
+     * values a canvas click would produce, so keyboard-only and screen-reader
+     * users have full parity with pointer users. */
+    _renderAccessibleTable: function (chartType, fields, rows, option, drillable) {
+        var self = this;
+        var items = [];
+        var headers = [];
+        var cap = 200;
+        var i;
+
+        if (chartType === 'chaingraph' && option && option.series && option.series[0]) {
+            headers = ['Item', 'Kind'];
+            var s0 = option.series[0];
+            var seenNode = {};
+            (s0.data || []).forEach(function (n) {
+                var lbl = chainNodeLabel(n.name);
+                var key = (n.rkKind || '') + '|' + lbl;
+                if (seenNode[key]) { return; }
+                seenNode[key] = true;
+                items.push({ cells: [lbl, n.rkKind || 'node'], values: [lbl, n.rkKind || ''] });
+            });
+            (s0.links || []).forEach(function (l) {
+                if (l.rkPoint) {
+                    items.push({
+                        cells: [l.rkPoint, l.rkPointKind || l.targetKind || 'port'],
+                        values: [l.rkPoint, l.rkPointKind || l.targetKind || ''],
+                    });
+                }
+            });
+        } else {
+            headers = (fields || []).map(function (f) { return f.name; });
+            var nClick = (CLICK_FIELDS[chartType] || []).length;
+            for (i = 0; i < rows.length; i++) {
+                var r = rows[i];
+                if (!r || !r.length) { continue; }
+                var vals;
+                if (chartType === 'heatmap' || chartType === 'prioritymatrix' || chartType === 'kevbridge') {
+                    if (num(r[2]) === 0) { continue; }
+                    vals = [String(r[0] === null ? '' : r[0]), String(r[1] === null ? '' : r[1])];
+                } else if (chartType === 'sankey' || nClick > 1) {
+                    vals = [String(r[0] === null ? '' : r[0]), String(r[1] === null ? '' : r[1])];
+                } else {
+                    vals = [String(r[0] === null ? '' : r[0])];
+                }
+                items.push({
+                    cells: r.map(function (c) { return c === null || c === undefined ? '' : String(c); }),
+                    values: vals,
+                });
+            }
+        }
+
+        if (!items.length) { return; }
+
+        var bar = document.createElement('div');
+        bar.className = 'rk-viz-a11y-bar';
+
+        var toggle = document.createElement('button');
+        toggle.type = 'button';
+        toggle.className = 'rk-viz-a11y-btn';
+        toggle.setAttribute('aria-expanded', 'false');
+        var tableId = 'rk-viz-a11y-' + Math.random().toString(36).slice(2, 9);
+        toggle.setAttribute('aria-controls', tableId);
+        toggle.textContent = (drillable ? 'View data & actions (' : 'View data table (') +
+            items.length + ')';
+
+        var wrap = document.createElement('div');
+        wrap.id = tableId;
+        wrap.className = 'rk-viz-a11y-wrap';
+        wrap.hidden = true;
+
+        var tbl = document.createElement('table');
+        tbl.className = 'rk-viz-a11y-table';
+        var thead = document.createElement('thead');
+        var htr = document.createElement('tr');
+        headers.forEach(function (h) {
+            var th = document.createElement('th');
+            th.scope = 'col';
+            th.textContent = h;
+            htr.appendChild(th);
+        });
+        if (drillable) {
+            var ath = document.createElement('th');
+            ath.scope = 'col';
+            ath.textContent = 'Action';
+            htr.appendChild(ath);
+        }
+        thead.appendChild(htr);
+        tbl.appendChild(thead);
+
+        var tbody = document.createElement('tbody');
+        var shown = Math.min(items.length, cap);
+        for (i = 0; i < shown; i++) {
+            (function (item) {
+                var tr = document.createElement('tr');
+                item.cells.forEach(function (txt) {
+                    var td = document.createElement('td');
+                    td.textContent = txt;
+                    tr.appendChild(td);
+                });
+                if (drillable) {
+                    var atd = document.createElement('td');
+                    var btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'rk-viz-a11y-action';
+                    btn.textContent = 'Select';
+                    btn.setAttribute('aria-label', 'Select ' + item.values.filter(Boolean).join(', '));
+                    btn.addEventListener('click', function (ev) {
+                        self._emitDrilldown(chartType, fields, item.values, ev);
+                    });
+                    atd.appendChild(btn);
+                    tr.appendChild(atd);
+                }
+                tbody.appendChild(tr);
+            }(items[i]));
+        }
+        tbl.appendChild(tbody);
+        wrap.appendChild(tbl);
+
+        if (items.length > cap) {
+            var more = document.createElement('div');
+            more.className = 'rk-viz-a11y-note';
+            more.textContent = 'Showing first ' + cap + ' of ' + items.length + ' items.';
+            wrap.appendChild(more);
+        }
+
+        toggle.addEventListener('click', function () {
+            var open = wrap.hidden;
+            wrap.hidden = !open;
+            toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
+
+        bar.appendChild(toggle);
+        this.el.appendChild(bar);
+        this.el.appendChild(wrap);
     },
 
     /* Light the whole route through whatever the pointer is on.

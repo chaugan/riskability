@@ -6,88 +6,102 @@
       <label>Host (wildcards allowed)</label>
       <default>*</default>
       <initialValue>*</initialValue>
+      <change>
+        <condition value="*">
+          <set token="rem_age_fleet">1</set>
+          <unset token="rem_age_host"></unset>
+          <set token="rem_age_scope">fleet-wide</set>
+        </condition>
+        <condition value="">
+          <set token="rem_age_fleet">1</set>
+          <unset token="rem_age_host"></unset>
+          <set token="rem_age_scope">fleet-wide</set>
+        </condition>
+        <condition>
+          <set token="rem_age_host">1</set>
+          <unset token="rem_age_fleet"></unset>
+          <set token="rem_age_scope">host $value$</set>
+        </condition>
+      </change>
     </input>
   </fieldset>
 
-  <!-- Drilldown state, set here rather than by <input type="hidden">.
-       Splunk 9 has no hidden input. It renders one as an ordinary text box
-       labelled with the token's name, so this page used to open with its
-       internal filter tokens sitting in the filter bar as editable fields,
-       offering the reader a place to type SPL into someone else's search.
-       init sets the same tokens with nothing on screen.
-       Each filter still needs an "everything" value, because a search token
-       cannot be conditional: the panels are malformed until the token exists. -->
   <init>
-    <set token="rem_sev_filter">sev=*</set>
+    <set token="rem_sev_tok">*</set>
     <set token="rem_sev_label">every severity</set>
-    <!-- Blank, unlike rem_sev_label, which reads "every severity" so panel
-         titles stay grammatical. A note that a panel is filtered must say
-         nothing when it is not. -->
     <set token="rem_note"></set>
+    <set token="rem_age_fleet">1</set>
+    <set token="rem_age_scope">fleet-wide</set>
   </init>
 
   <row>
     <panel>
       <title>Open</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_open_findings` | search hostname=$host_tok|s$ | stats dc(finding_key) AS n</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="underLabel">still present on the host</option>
-        <option name="rangeColors">["0x53a051","0xdc4e41"]</option>
-        <option name="rangeValues">[0]</option>
-        <option name="useColors">1</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">issues</option>
+        <option name="riskability.riskability_chart.metricName">Open</option>
+        <option name="riskability.riskability_chart.valueLabel">still present on the host</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
     <panel>
       <title>Mitigated</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_findings_now` | search hostname=$host_tok|s$ | where status="mitigated" | stats dc(finding_key) AS n</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="underLabel">package upgraded at the same path</option>
-        <option name="colorBy">value</option>
-        <option name="rangeColors">["0x708794","0x53a051"]</option>
-        <option name="rangeValues">[0]</option>
-        <option name="useColors">1</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">mitigated</option>
+        <option name="riskability.riskability_chart.metricName">Mitigated</option>
+        <option name="riskability.riskability_chart.valueLabel">package upgraded at the same path</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
     <panel>
       <title>Removed</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_findings_now` | search hostname=$host_tok|s$ | where status="removed" | stats dc(finding_key) AS n</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="underLabel">package no longer at that path</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Removed</option>
+        <option name="riskability.riskability_chart.valueLabel">package no longer at that path</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
     <panel>
       <title>Unknown</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_findings_now` | search hostname=$host_tok|s$ | where status="unknown" | stats dc(finding_key) AS n</query>
         </search>
-        <option name="drilldown">none</option>
-        <option name="underLabel">host stopped reporting</option>
-        <option name="rangeColors">["0x53a051","0xf8be34"]</option>
-        <option name="rangeValues">[0]</option>
-        <option name="useColors">1</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">unknown</option>
+        <option name="riskability.riskability_chart.metricName">Unknown</option>
+        <option name="riskability.riskability_chart.valueLabel">host stopped reporting</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
   </row>
 
   <row>
     <panel>
-      <title>How long findings stay open, by severity</title>
-      <viz type="riskability.riskability_chart">
+      <title>How long findings stay open, by severity ($rem_age_scope$)</title>
+      <!-- Fleet-wide path reads the hourly dimension rollup; filtered host path
+           computes exact percentiles over the selected host(s). Both explicitly
+           set colorScale=severity and valueUnit=days so days open are never
+           coloured or labelled as exploit probability. -->
+      <viz type="riskability.riskability_chart" depends="$rem_age_fleet$">
         <search>
-          <!-- Percentiles come from the hourly dimension rollup, computed
-               there because a percentile cannot be recomputed from an
-               aggregate afterwards. This panel used to read every open finding
-               to work them out. -->
           <query>| inputlookup riskability_openstate_dim_lookup
 | where dim="severity"
 | rename value AS sev, age_lo AS lo, age_q1 AS q1, age_med AS med,
@@ -97,10 +111,40 @@
 | fields sev, lo, q1, med, q3, hi</query>
         </search>
         <option name="riskability.riskability_chart.chartType">boxplot</option>
+        <option name="riskability.riskability_chart.colorScale">severity</option>
+        <option name="riskability.riskability_chart.valueUnit">days</option>
         <option name="riskability.riskability_chart.valueLabel">days open</option>
         <option name="riskability.riskability_chart.emptyText">Not enough open findings to describe an age distribution.</option>
         <drilldown>
-          <set token="rem_sev_filter">sev="$row.sev$"</set>
+          <set token="rem_sev_tok">$row.sev$</set>
+          <set token="rem_sev_label">$row.sev$</set>
+          <set token="rem_note">$row.sev$ severity</set>
+          <set token="rem_any_filter">1</set>
+        </drilldown>
+        <option name="height">380</option>
+      </viz>
+      <viz type="riskability.riskability_chart" depends="$rem_age_host$">
+        <search>
+          <query>| `riskability_open_findings`
+| search hostname=$host_tok|s$
+| eval rk_age = round((now() - tonumber(coalesce(first_seen, first_found))) / 86400, 1)
+| where isnotnull(rk_age) AND rk_age &gt;= 0
+| eval sev = coalesce(severity, "unrated")
+| stats min(rk_age) AS lo, perc25(rk_age) AS q1, median(rk_age) AS med,
+        perc75(rk_age) AS q3, max(rk_age) AS hi, dc(cve_id) AS cves BY sev
+| where cves &gt;= 3
+| eval lo = round(lo, 1), q1 = round(q1, 1), med = round(med, 1),
+       q3 = round(q3, 1), hi = round(hi, 1)
+| sort 50000 - cves
+| fields sev, lo, q1, med, q3, hi</query>
+        </search>
+        <option name="riskability.riskability_chart.chartType">boxplot</option>
+        <option name="riskability.riskability_chart.colorScale">severity</option>
+        <option name="riskability.riskability_chart.valueUnit">days</option>
+        <option name="riskability.riskability_chart.valueLabel">days open</option>
+        <option name="riskability.riskability_chart.emptyText">Not enough open findings for this host selection to describe an age distribution (needs at least 3 distinct CVEs per severity).</option>
+        <drilldown>
+          <set token="rem_sev_tok">$row.sev$</set>
           <set token="rem_sev_label">$row.sev$</set>
           <set token="rem_note">$row.sev$ severity</set>
           <set token="rem_any_filter">1</set>
@@ -108,7 +152,7 @@
         <option name="height">380</option>
       </viz>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>Age is time since Riskability first saw the finding.</b>
           <span>
             Not since the CVE was published, and not since the host became vulnerable. On a
@@ -133,7 +177,7 @@
         <div class="rk-drill-bar">
           <span class="rk-drill-state">Filtered by $rem_sev_label$</span>
           <a class="rk-drill-clear"
-             href="riskability_remediation?form.host_tok=$host_tok$">Clear</a>
+             href="riskability_remediation?form.host_tok=$host_tok|u$">Clear</a>
         </div>
       </html>
     </panel>
@@ -147,15 +191,18 @@
           <query>| `riskability_mitigated_findings`
 | search hostname=$host_tok|s$
 | eval sev = coalesce(severity, "unrated")
-| search $rem_sev_filter$
+| search sev=$rem_sev_tok|s$
 | eval fixed_after_days = round((last_seen - first_seen)/86400, 1)
-| eval root = if(scope_id!="", scope_id, "host")
-| eval path = replace(path, "\\\\\\\\", "\\\\")
-| table cve_id, package, ecosystem, mitigation, root, hostname, path, fixed_after_days, epss
-| rename cve_id AS "CVE", package AS "Package", ecosystem AS "Type",
+| eval root = if(isnull(scope_id) OR scope_id="" OR scope_id="/", "host", scope_id)
+| eval path = if(isnull(path) OR trim(path)="", "path unavailable", replace(path, "\\\\\\\\", "\\\\"))
+| eval cve_display = if(isnull(cve_id) OR trim(cve_id)="", "identifier unavailable", cve_id)
+| eval epss_pct = if(isnotnull(epss) AND epss!="", round(tonumber(epss) * 100, 1), null())
+| eval rk_epss_sort = coalesce(epss_pct, -1)
+| sort 50000 - rk_epss_sort
+| table cve_display, package, ecosystem, mitigation, root, hostname, path, fixed_after_days, epss_pct
+| rename cve_display AS "CVE", package AS "Package", ecosystem AS "Type",
          mitigation AS "Version change", root AS "Root", hostname AS "Host",
-         path AS "Found at", fixed_after_days AS "Open for (days)", epss AS "EPSS"
-| sort 50000 - "EPSS"</query>
+         path AS "Found at", fixed_after_days AS "Open for (days)", epss_pct AS "EPSS %"</query>
         </search>
         <option name="riskability.riskability_grid.filterNote">$rem_note$</option>
         <option name="riskability.riskability_grid.drilldown">disabled</option>
@@ -188,13 +235,14 @@
           <query>| `riskability_findings_now`
 | search hostname=$host_tok|s$
 | eval sev = coalesce(severity, "unrated")
-| search $rem_sev_filter$
+| search sev=$rem_sev_tok|s$
 | where status="removed" OR status="unknown"
-| eval root = if(scope_id!="", scope_id, "host")
-| eval path = replace(path, "\\\\\\\\", "\\\\")
-| table cve_id, package, last_version, status, root, hostname, path, last_seen
+| eval root = if(isnull(scope_id) OR scope_id="" OR scope_id="/", "host", scope_id)
+| eval path = if(isnull(path) OR trim(path)="", "path unavailable", replace(path, "\\\\\\\\", "\\\\"))
+| eval cve_display = if(isnull(cve_id) OR trim(cve_id)="", "identifier unavailable", cve_id)
+| table cve_display, package, last_version, status, root, hostname, path, last_seen
 | eval last_seen = strftime(last_seen, "%Y-%m-%d %H:%M")
-| rename cve_id AS "CVE", package AS "Package", last_version AS "Last seen version",
+| rename cve_display AS "CVE", package AS "Package", last_version AS "Last seen version",
          status AS "Status", root AS "Root", hostname AS "Host", path AS "Found at",
          last_seen AS "Last reported"</query>
         </search>
@@ -227,7 +275,7 @@
         <option name="height">380</option>
       </viz>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>This is when Riskability first saw a finding, not when it appeared.</b>
           <span>
             Bars cluster around scan and feed-import times rather than real events, so the

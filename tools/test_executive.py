@@ -92,7 +92,7 @@ def main():
     st = open(os.path.join(APP, "default", "data", "ui", "views", "riskability_start.xml"), encoding="utf-8").read()
     q = " ".join(raw.split())
     check("open findings and accepted come from riskability_openstate_host_lookup, as Fleet overview",
-          "inputlookup riskability_openstate_host_lookup | stats count AS hosts_open, sum(findings) AS open_findings, sum(accepted) AS accepted" in q
+          "inputlookup riskability_openstate_host_lookup | stats count AS rk_hosts_all, count(eval(findings&gt;0)) AS hosts_open, sum(findings) AS open_findings, sum(accepted) AS accepted" in q
           and "inputlookup riskability_openstate_host_lookup | stats sum(findings) AS n" in " ".join(ov.split()))
     check("known-exploited present is Fleet overview's KEV table filter",
           'inputlookup riskability_openstate_cve_lookup | where isnotnull(kev_added) AND kev_added!=""' in q

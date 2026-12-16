@@ -32,25 +32,25 @@ MACROS = os.path.join(ROOT, "app", "riskability", "default", "macros.conf")
 STANZA = "[riskability_escalation_rules]"
 
 
-def compiled() -> str:
+def compiled(every=False) -> str:
     rules, _problems = escalate.load_rules(open(RULES, encoding="utf-8").read())
-    return escalate.to_spl(rules)
+    return escalate.to_spl(rules, field="rk_esc_hits_all", every=True) if every else escalate.to_spl(rules)
 
 
-def current() -> str:
+def current(stanza) -> str:
     text = open(MACROS, encoding="utf-8").read()
-    i = text.index(STANZA)
+    i = text.index(stanza)
     block = text[i:]
     m = re.search(r"^definition = (.*?)^iseval", block, re.S | re.M)
     if not m:
-        raise SystemExit("could not read the definition out of %s" % STANZA)
+        raise SystemExit("could not read the definition out of %s" % stanza)
     # conf continuations: a trailing backslash joins the next line
     return m.group(1).rstrip().replace("\\\n", "\n").rstrip()
 
 
-def main() -> int:
-    want = compiled()
-    have = current()
+def build(stanza, every=False) -> int:
+    want = compiled(every)
+    have = current(stanza)
     if want == have:
         print("up to date")
         return 0
@@ -59,7 +59,7 @@ def main() -> int:
               % (have.replace("\n", "\n  "), want.replace("\n", "\n  ")))
         return 1
     text = open(MACROS, encoding="utf-8").read()
-    i = text.index(STANZA)
+    i = text.index(stanza)
     block = text[i:]
     body = "\\\n".join(want.split("\n"))
     block = re.sub(r"^definition = .*?^iseval", "definition = %s\niseval" % body,
@@ -70,4 +70,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(max(build(STANZA), build("[riskability_escalation_rules_all]", True)))

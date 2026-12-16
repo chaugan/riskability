@@ -13,14 +13,15 @@
   <row>
     <panel>
       <html>
-        <div class="rk-status rk-warn" style="margin:0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:0">
           <b>An exception is a decision, not a measurement.</b>
           <span>
             Everything here is a real vulnerability still present on the host, excluded from
             the risk numbers because somebody recorded a reason and a control, attributed to
             them. <b>Fleet overview</b> always shows how many are excluded this way, so a quiet
-            dashboard cannot be mistaken for a clean fleet. Accepting a risk needs the
-            <code>riskability_accept_risk</code> capability.
+            dashboard cannot be mistaken for a clean fleet. On authenticated Splunk, the
+            <code>riskability_exception_creator</code> role lets you add exceptions from Findings.
+            Editing, withdrawing or reactivating a decision requires <code>riskability_accept_risk</code>.
           </span>
         </div>
       </html>
@@ -30,53 +31,61 @@
   <row>
     <panel>
       <title>Active</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_exceptions_now` | where exc_state="active" | stats count AS n</query>
         </search>
-        <option name="underLabel">exceptions in force</option>
-        <option name="drilldown">none</option>
-        <option name="useColors">0</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Active</option>
+        <option name="riskability.riskability_chart.valueLabel">exceptions in force</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
     <panel>
       <title>Findings excluded</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_accepted_findings` | stats dc(finding_key) AS n</query>
         </search>
-        <option name="underLabel">taken out of every risk number</option>
-        <option name="drilldown">none</option>
-        <option name="useColors">0</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">neutral</option>
+        <option name="riskability.riskability_chart.metricName">Findings excluded</option>
+        <option name="riskability.riskability_chart.valueLabel">taken out of every risk number</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
     <panel>
       <title>Expired</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_exceptions_now` | where exc_state="expired" | stats count AS n</query>
         </search>
-        <option name="underLabel">lapsed; findings are back in the pool</option>
-        <option name="rangeColors">["0x708794","0xf8be34"]</option>
-        <option name="rangeValues">[0]</option>
-        <option name="useColors">1</option>
-        <option name="drilldown">none</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">review</option>
+        <option name="riskability.riskability_chart.metricName">Expired</option>
+        <option name="riskability.riskability_chart.valueLabel">lapsed; findings are back in the pool</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
     <panel>
       <title>Expiring within 14 days</title>
-      <single>
+      <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_exceptions_now`
 | where exc_state="active" AND expires_at!="" AND tonumber(expires_at) &lt; relative_time(now(), "+14d")
 | stats count AS n</query>
         </search>
-        <option name="underLabel">review these before they lapse</option>
-        <option name="rangeColors">["0x708794","0xf8be34"]</option>
-        <option name="rangeValues">[0]</option>
-        <option name="useColors">1</option>
-        <option name="drilldown">none</option>
-      </single>
+        <option name="riskability.riskability_chart.chartType">metric</option>
+        <option name="riskability.riskability_chart.metricScale">review</option>
+        <option name="riskability.riskability_chart.metricName">Expiring within 14 days</option>
+        <option name="riskability.riskability_chart.valueLabel">review these before they lapse</option>
+        <option name="riskability.riskability_chart.drilldown">disabled</option>
+        <option name="height">92</option>
+      </viz>
     </panel>
   </row>
 
@@ -85,7 +94,7 @@
       <html>
         <div id="rk-exc-reg-toolbar" class="rk-exc-toolbar">
           <span class="rk-exc-hint">Select an entry to edit it or return it to the risk pool.</span>
-          <span id="rk-exc-reg-summary" class="rk-exc-summary"></span>
+          <span id="rk-exc-reg-summary" class="rk-exc-summary" role="status" aria-live="polite"></span>
           <button id="rk-exc-reg-edit" class="rk-exc-btn" type="button" disabled="disabled">Edit&#8230;</button>
           <button id="rk-exc-reg-revoke" class="rk-exc-btn" type="button" disabled="disabled">Return to risk pool</button>
         </div>
@@ -102,15 +111,16 @@
 | where exc_state="active"
 | search hostname=$exc_host_tok|s$ OR scope_kind="fleet_cve"
 | sort 50000 - created_at
-| table cve_id, scope_label, scope_kind, reason_kind, control, expires_label, findings_covered, hosts_covered, created_by, created_label, notes, exception_key
+| table cve_id, scope_label, scope_kind, reason_kind, control, expires_label, expires_at, findings_covered, hosts_covered, created_by, created_label, notes, exception_key
 | rename cve_id AS "CVE", scope_label AS "Applies to", scope_kind AS "Scope",
          reason_kind AS "Reason", control AS "Control in place",
-         expires_label AS "Review by", findings_covered AS "Findings", hosts_covered AS "Hosts",
+         expires_label AS "Review by", expires_at AS "ExpiresAt",
+         findings_covered AS "Findings", hosts_covered AS "Hosts",
          created_by AS "By", created_label AS "Created", notes AS "Notes",
          exception_key AS "Key"</query>
         </search>
         <option name="riskability.riskability_grid.selectable">yes</option>
-        <option name="riskability.riskability_grid.hideColumns">Key</option>
+        <option name="riskability.riskability_grid.hideColumns">Key,ExpiresAt</option>
         <option name="riskability.riskability_grid.drilldown">disabled</option>
         <option name="riskability.riskability_grid.emptyText">No active exceptions. Every finding the matcher reports is counted in the risk numbers.</option>
         <option name="height">380</option>
@@ -124,7 +134,7 @@
         <div id="rk-exc-exp-toolbar" class="rk-exc-toolbar">
           <span class="rk-exc-hint">These have lapsed; their findings are counted again. Select
             one to re-accept it with a new review date.</span>
-          <span id="rk-exc-exp-summary" class="rk-exc-summary"></span>
+          <span id="rk-exc-exp-summary" class="rk-exc-summary" role="status" aria-live="polite"></span>
           <button id="rk-exc-exp-reaccept" class="rk-exc-btn" type="button" disabled="disabled">Re-accept&#8230;</button>
         </div>
       </html>
@@ -141,13 +151,14 @@
 | search hostname=$exc_host_tok|s$ OR scope_kind="fleet_cve"
 | eval ended = if(exc_state="revoked", strftime(tonumber(revoked_at), "%Y-%m-%d %H:%M"), expires_label)
 | sort 50000 - created_at
-| table exc_state, cve_id, scope_label, reason_kind, control, ended, created_by, notes, exception_key
+| table exc_state, cve_id, scope_label, scope_kind, reason_kind, control, ended, expires_at, created_by, notes, exception_key
 | rename exc_state AS "State", cve_id AS "CVE", scope_label AS "Applies to",
-         reason_kind AS "Reason", control AS "Control in place", ended AS "Ended",
+         scope_kind AS "Scope", reason_kind AS "Reason", control AS "Control in place",
+         ended AS "Ended", expires_at AS "ExpiresAt",
          created_by AS "By", notes AS "Notes", exception_key AS "Key"</query>
         </search>
         <option name="riskability.riskability_grid.selectable">yes</option>
-        <option name="riskability.riskability_grid.hideColumns">Key</option>
+        <option name="riskability.riskability_grid.hideColumns">Key,Scope,ExpiresAt</option>
         <option name="riskability.riskability_grid.drilldown">disabled</option>
         <option name="riskability.riskability_grid.emptyText">Nothing has lapsed or been withdrawn.</option>
         <option name="height">420</option>
@@ -176,7 +187,7 @@
         <option name="height">420</option>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>The trail lives in an index, not in the register.</b>
           <span>
             A register can be rewritten by whoever may write it. These events are append-only

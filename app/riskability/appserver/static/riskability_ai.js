@@ -11,6 +11,9 @@
  * replaces the stored one on save, an empty field leaves it alone. Test
  * buttons send the typed value (or the stored one, server-side) so an admin
  * can validate a change before saving it.
+ *
+ * Opening this page never triggers an outbound probe: /v1/models and test
+ * completions run only when the operator clicks an explicit button.
  */
 (function () {
     "use strict";
@@ -44,27 +47,44 @@
         // the slowest legal call (Test analysis on a loaded small GPU at the
         // default timeout), and an abort becomes an explicit message rather
         // than an eternal spinner.
-        var controller = new AbortController();
-        var timer = setTimeout(function () { controller.abort(); }, 180000);
+        var controller = typeof AbortController === "function" ? new AbortController() : null;
+        var timer = controller ? setTimeout(function () { controller.abort(); }, 180000) : null;
         var headers = { "X-Splunk-Form-Key": csrfToken(), "X-Requested-With": "XMLHttpRequest" };
-        var opts = { method: method, headers: headers, credentials: "same-origin",
-                     signal: controller.signal };
+        var opts = { method: method, headers: headers, credentials: "same-origin" };
+        if (controller) { opts.signal = controller.signal; }
         if (body !== undefined) {
             headers["Content-Type"] = "application/json";
             opts.body = JSON.stringify(body);
         }
         return fetch(endpoint(), opts).then(function (r) {
-            clearTimeout(timer);
+            if (timer) clearTimeout(timer);
             return r.text().then(function (text) {
-                var data;
-                try { data = JSON.parse(text); } catch (e) { data = { error: text }; }
-                if (!r.ok || data.error) {
-                    throw new Error(data.error || ("HTTP " + r.status));
+                var data = null;
+                var parsed = false;
+                if (text) {
+                    try {
+                        data = JSON.parse(text);
+                        parsed = data && typeof data === "object";
+                    } catch (e) {
+                        parsed = false;
+                    }
+                }
+                if (!r.ok) {
+                    if (r.status === 403) {
+                        throw new Error("Permission denied (HTTP 403). This page requires riskability_ai_admin.");
+                    }
+                    throw new Error((parsed && data.error) ? data.error : ("HTTP " + r.status));
+                }
+                if (!parsed) {
+                    throw new Error("Unexpected non-JSON response from server (HTTP " + r.status + ").");
+                }
+                if (data.error) {
+                    throw new Error(data.error);
                 }
                 return data;
             });
         }).catch(function (err) {
-            clearTimeout(timer);
+            if (timer) clearTimeout(timer);
             if (err && err.name === "AbortError") {
                 throw new Error("no answer after 180 seconds - reload the page "
                     + "and check splunkd's health before retrying");
@@ -78,11 +98,7 @@
 
     // The fields of [connection], split by the card they render on. Every
     // entry here MUST have a matching input created in renderConnection or
-    // renderHardware — formValues() reads them all, and a field listed here
-    // but never rendered made Save throw "Cannot read properties of
-    // undefined" before the request was even sent, freezing the button on
-    // "Saving…". That mismatch is exactly what this split makes visible:
-    // both loops iterate their own list, and formValues iterates the union.
+    // renderHardware — formValues() reads them all.
     var CONNECTION_FIELDS = [
         ["endpoint_url", "Endpoint URL (OpenAI-compatible, no /v1)", "https://gpu-cve-01.internal:8000"],
         ["model", "Model name, as /v1/models reports it (Fetch models lists them)", "foundation-sec-8b"]
@@ -95,8 +111,11 @@
     ];
     var ALL_FIELDS = CONNECTION_FIELDS.concat(PIPELINE_FIELDS);
 
-    var state = null;   // the GET reply
-    var form = {};      // input elements by field name
+    var state = null;          // the GET reply
+    var form = {};             // input elements by field name
+    var pendingNotice = null;  // survives reload after Save / Switch / Clear
+    var cachedModels = null;   // { endpoint: str, models: [...] } from explicit click
+    var restoreFocusId = null;
 
     function inputFor(name) { return form[name]; }
 
@@ -116,10 +135,21 @@
         return form.password.value;
     }
 
+    function buildNoticeBox(notice) {
+        var box = el("div", "rk-status rk-status-live rk-ai-notice " + (notice.kind || "rk-good"));
+        box.setAttribute("role", "status");
+        box.setAttribute("aria-live", "polite");
+        box.appendChild(el("b", null, notice.title));
+        (notice.lines || []).forEach(function (line) {
+            if (line) { box.appendChild(el("span", null, line)); }
+        });
+        return box;
+    }
+
     function renderStatus(card) {
         var cfg = state.config;
         var on = cfg.enabled === "1";
-        var st = el("div", "rk-status " + (on ? "rk-good" : "rk-warn"));
+        var st = el("div", "rk-status rk-status-live " + (on ? "rk-good" : "rk-warn"));
         st.appendChild(el("b", null, on
             ? "AI analysis is switched ON."
             : "AI analysis is switched off."));
@@ -130,6 +160,10 @@
             : " The user-facing app shows no AI page at all, the queue search is "
               + "disabled, and nothing leaves this instance. Configure the connection, "
               + "run the tests, then switch it on."));
+        if (state.view_sync_pending) {
+            st.className = "rk-status rk-status-live rk-warn";
+            st.textContent = "AI page permissions differ from the saved settings. Allow time for replication. Save again if the difference persists.";
+        }
         card.appendChild(st);
 
         var dl = el("dl", "rk-facts");
@@ -138,7 +172,7 @@
          ["Secret", state.password_set ? "stored in Splunk's encrypted password store" : "not set"],
          ["Model", cfg.model],
          ["Classifier (optional)", cfg.bert_url || "not configured"],
-         ["TLS verification", cfg.verify_tls === "1" ? "on" : "OFF — set only for a self-signed certificate"],
+         ["TLS verification", cfg.verify_tls === "1" ? "on" : "OFF \u2014 set only for a self-signed certificate"],
          ["Queue search", state.searches["Riskability AI - generate candidate queue"]
              && !state.searches["Riskability AI - generate candidate queue"].disabled
              ? "scheduled (hourly at :50)" : "disabled"],
@@ -159,34 +193,41 @@
 
         var grid = el("div", "rk-ai-grid");
 
-        function addText(name, label, placeholder) {
-            var wrap = el("label", "rk-ai-field");
-            wrap.appendChild(el("span", null, label));
+        function addText(name, labelText, placeholder) {
+            var wrap = el("div", "rk-ai-field");
+            var id = "rk-ai-" + name;
+            var lab = el("label", null, labelText);
+            lab.htmlFor = id;
+            lab.setAttribute("for", id);
             var input = el("input", "rk-input");
+            input.id = id;
             input.type = "text";
             input.value = cfg[name] || "";
             input.placeholder = placeholder || "";
             input.spellcheck = false;
             form[name] = input;
+            wrap.appendChild(lab);
             wrap.appendChild(input);
             grid.appendChild(wrap);
+            return input;
         }
 
         CONNECTION_FIELDS.forEach(function (f) { addText(f[0], f[1], f[2]); });
 
-        // The model name is whatever the server calls it, and nobody should
-        // have to guess it: Fetch models asks the endpoint (with the URL and
-        // the auth typed above, or the stored secret) for /v1/models and
-        // offers the answer as a list. Picking one writes the text field, so
-        // Save works exactly as before; a server that lists nothing, or a
-        // name the server does not list, stays typed by hand.
+        // Fetch models asks the endpoint (only on explicit button press) for
+        // /v1/models and offers the answer as a list. Never called on load.
         var pickWrap = el("div", "rk-ai-field rk-ai-modelpick");
         var pickRow = el("div", "rk-ai-modelpick-row");
         var fetchBtn = el("button", "rk-btn", "Fetch models");
+        fetchBtn.id = "rk-ai-fetch-models";
         fetchBtn.type = "button";
         var pick = el("select", "rk-select");
+        pick.id = "rk-ai-model-pick";
+        pick.setAttribute("aria-label", "Available models listed by the endpoint");
         pick.hidden = true;
         var pickMsg = el("span", "rk-dim");
+        pickMsg.setAttribute("role", "status");
+        pickMsg.setAttribute("aria-live", "polite");
         pickRow.appendChild(fetchBtn);
         pickRow.appendChild(pick);
         pickWrap.appendChild(pickRow);
@@ -201,7 +242,7 @@
                 pickMsg.textContent = "The endpoint lists no models; type the name by hand.";
                 return;
             }
-            var head = el("option", null, "Choose a model (" + models.length + " listed)…");
+            var head = el("option", null, "Choose a model (" + models.length + " listed)\u2026");
             head.value = "";
             pick.appendChild(head);
             var listed = false;
@@ -230,13 +271,20 @@
             }
         });
         fetchBtn.addEventListener("click", function () {
+            if (!(form.endpoint_url.value || "").trim()) {
+                pickMsg.textContent = "Enter an endpoint URL before fetching models.";
+                form.endpoint_url.focus();
+                return;
+            }
             fetchBtn.disabled = true;
-            pickMsg.textContent = "Asking the endpoint for /v1/models…";
+            pickMsg.textContent = "Asking the endpoint for /v1/models\u2026";
             request("POST", { action: "test_connection", config: formValues(),
                               password: typedPassword() })
                 .then(function (r) {
                     fetchBtn.disabled = false;
-                    offerModels(r.models || []);
+                    var models = r.models || [];
+                    cachedModels = { endpoint: (form.endpoint_url.value || "").trim(), models: models };
+                    offerModels(models);
                 })
                 .catch(function (e) {
                     fetchBtn.disabled = false;
@@ -245,28 +293,28 @@
                 });
         });
         form._offerModels = offerModels;
-        // With an endpoint already configured the list is fetched on load, so
-        // the drop-down is there when the page opens rather than only after a
-        // click; the button remains for after the URL or the auth is edited.
-        // Deferred a tick: formValues() reads inputs this function creates
-        // further down (auth, username, secret, TLS), which do not exist yet
-        // at this line.
-        if ((cfg.endpoint_url || "").trim()) {
-            pickMsg.textContent = "Asking the endpoint for /v1/models…";
-            setTimeout(function () {
-                request("POST", { action: "test_connection", config: formValues(),
-                                  password: "" })
-                    .then(function (r) { offerModels(r.models || []); })
-                    .catch(function (e) {
-                        pickMsg.textContent = "Could not list models: " + e.message
-                            + " Fix the connection and press Fetch models.";
-                    });
-            }, 0);
+
+        // No automatic probe on load: show either cached models from this
+        // session (if the user already clicked Fetch models) or an honest
+        // "Not checked" / last-test note.
+        var configuredUrl = (cfg.endpoint_url || "").trim();
+        if (cachedModels && cachedModels.endpoint === configuredUrl && configuredUrl) {
+            offerModels(cachedModels.models);
+        } else if (configuredUrl) {
+            pickMsg.textContent = cfg.last_test
+                ? ("Not checked this session (last test: " + cfg.last_test +
+                   "). Press Fetch models to query /v1/models.")
+                : "Not checked. Press Fetch models to query /v1/models on the configured endpoint.";
+        } else {
+            pickMsg.textContent = "Enter an endpoint URL, then press Fetch models to list available models.";
         }
 
-        var authWrap = el("label", "rk-ai-field");
-        authWrap.appendChild(el("span", null, "Authentication"));
+        var authWrap = el("div", "rk-ai-field");
+        var authLab = el("label", null, "Authentication");
+        authLab.htmlFor = "rk-ai-auth_type";
+        authLab.setAttribute("for", "rk-ai-auth_type");
         var auth = el("select", "rk-select");
+        auth.id = "rk-ai-auth_type";
         [["none", "None"], ["bearer", "Bearer token (vLLM --api-key)"],
          ["basic", "Basic (username + password)"]].forEach(function (o) {
             var opt = el("option", null, o[1]);
@@ -275,24 +323,42 @@
             auth.appendChild(opt);
         });
         form.auth_type = auth;
+        authWrap.appendChild(authLab);
         authWrap.appendChild(auth);
         grid.appendChild(authWrap);
 
-        addText("username", "Username (basic auth only)", "");
+        var userInput = addText("username", "Username (basic auth only)", "");
 
-        var pwWrap = el("label", "rk-ai-field");
-        pwWrap.appendChild(el("span", null,
-            state.password_set ? "Secret (stored — type to replace)" : "Secret (API key or password)"));
+        var pwWrap = el("div", "rk-ai-field");
+        var pwLab = el("label", null,
+            state.password_set ? "Secret (stored \u2014 type to replace)" : "Secret (API key or password)");
+        pwLab.htmlFor = "rk-ai-password";
+        pwLab.setAttribute("for", "rk-ai-password");
         var pw = el("input", "rk-input");
+        pw.id = "rk-ai-password";
         pw.type = "password";
         pw.autocomplete = "new-password";
         pw.placeholder = state.password_set ? "leave empty to keep the stored secret" : "";
         form.password = pw;
+        pwWrap.appendChild(pwLab);
         pwWrap.appendChild(pw);
         grid.appendChild(pwWrap);
 
+        function syncAuthControls() {
+            var mode = auth.value;
+            userInput.disabled = (mode !== "basic");
+            userInput.title = mode !== "basic" ? "Used only when Authentication is set to Basic." : "";
+            pw.disabled = (mode === "none");
+            pw.title = mode === "none" ? "No secret is sent when Authentication is None." : "";
+        }
+        auth.addEventListener("change", syncAuthControls);
+        syncAuthControls();
+
         var tlsWrap = el("label", "rk-ai-field rk-ai-check");
+        tlsWrap.htmlFor = "rk-ai-verify_tls";
+        tlsWrap.setAttribute("for", "rk-ai-verify_tls");
         var tls = el("input");
+        tls.id = "rk-ai-verify_tls";
         tls.type = "checkbox";
         tls.checked = cfg.verify_tls === "1";
         form.verify_tls = tls;
@@ -305,36 +371,84 @@
 
         var btns = el("div", "rk-upload");
         var saveMsg = el("div", "rk-dim");
+        saveMsg.setAttribute("role", "status");
+        saveMsg.setAttribute("aria-live", "polite");
+        var noticeHost = el("div", "rk-ai-conn-notice");
 
         var save = el("button", "rk-btn rk-btn-primary", "Save connection");
+        save.id = "rk-ai-save";
         save.type = "button";
+        var test = el("button", "rk-btn", "Test connection");
+        test.id = "rk-ai-test-conn";
+        test.type = "button";
+        var analyze = el("button", "rk-btn", "Test analysis");
+        analyze.id = "rk-ai-test-analysis";
+        analyze.type = "button";
+        var clear = el("button", "rk-btn", "Remove stored secret");
+        clear.id = "rk-ai-clear-secret";
+        clear.type = "button";
+        if (!state.password_set) {
+            clear.disabled = true;
+            clear.title = "No secret is currently stored.";
+        }
+
+        function setConnBusy(busy) {
+            save.disabled = busy;
+            test.disabled = busy;
+            analyze.disabled = busy;
+            fetchBtn.disabled = busy;
+            clear.disabled = busy || !state.password_set;
+        }
+
         save.addEventListener("click", function () {
-            save.disabled = true;
-            saveMsg.textContent = "Saving…";
+            setConnBusy(true);
+            noticeHost.textContent = "";
+            saveMsg.textContent = "Saving\u2026";
             var body = { action: "set", config: formValues() };
             if (typedPassword()) body.password = typedPassword();
             request("POST", body).then(function (r) {
-                saveMsg.textContent = r.password_message || "Saved.";
+                var lines = [];
+                if (r.password_message) lines.push(r.password_message);
+                (r.reminders || []).forEach(function (line) { lines.push(line); });
+                pendingNotice = {
+                    section: "connection",
+                    kind: "rk-good",
+                    title: "Saved.",
+                    lines: lines.length ? lines : ["Connection and pipeline settings updated."]
+                };
+                restoreFocusId = "rk-ai-save";
                 form.password.value = "";
                 load();
             }).catch(function (e) {
-                saveMsg.textContent = "Failed: " + e.message;
-                save.disabled = false;
+                setConnBusy(false);
+                saveMsg.textContent = "";
+                noticeHost.textContent = "";
+                noticeHost.appendChild(buildNoticeBox({
+                    kind: "rk-bad",
+                    title: "Not saved.",
+                    lines: [e.message]
+                }));
             });
         });
         btns.appendChild(save);
 
-        var test = el("button", "rk-btn", "Test connection");
-        test.type = "button";
         test.addEventListener("click", function () {
+            if (!(form.endpoint_url.value || "").trim()) {
+                saveMsg.textContent = "Enter an endpoint URL before testing the connection.";
+                form.endpoint_url.focus();
+                return;
+            }
             test.disabled = true;
-            saveMsg.textContent = "Testing…";
+            noticeHost.textContent = "";
+            saveMsg.textContent = "Testing\u2026";
             request("POST", { action: "test_connection", config: formValues(),
                               password: typedPassword() })
                 .then(function (r) {
                     test.disabled = false;
+                    var models = r.models || [];
+                    cachedModels = { endpoint: (form.endpoint_url.value || "").trim(), models: models };
                     saveMsg.textContent = "Reachable in " + r.latency_ms + " ms. Models: " +
-                        (r.models.join(", ") || "none listed");
+                        (models.join(", ") || "none listed");
                     // The same answer fills the picker beside the model field.
                     if (form._offerModels) form._offerModels(r.models || []);
                 })
@@ -345,11 +459,15 @@
         });
         btns.appendChild(test);
 
-        var analyze = el("button", "rk-btn", "Test analysis");
-        analyze.type = "button";
         analyze.addEventListener("click", function () {
+            if (!(form.endpoint_url.value || "").trim()) {
+                saveMsg.textContent = "Enter an endpoint URL before testing analysis.";
+                form.endpoint_url.focus();
+                return;
+            }
             analyze.disabled = true;
-            saveMsg.textContent = "Analyzing a synthetic finding — a small GPU card can take a minute…";
+            noticeHost.textContent = "";
+            saveMsg.textContent = "Analyzing a synthetic finding \u2014 a small GPU card can take a minute\u2026";
             request("POST", { action: "test_completion", config: formValues(),
                               password: typedPassword() })
                 .then(function (r) {
@@ -371,21 +489,40 @@
         });
         btns.appendChild(analyze);
 
-        var clear = el("button", "rk-btn", "Remove stored secret");
-        clear.type = "button";
         clear.addEventListener("click", function () {
             if (!window.confirm("Remove the stored secret? The pipeline cannot "
                     + "authenticate until a new one is saved.")) return;
-            clear.disabled = true;
-            request("POST", { action: "clear_password" }).then(load).catch(function (e) {
-                clear.disabled = false;
-                saveMsg.textContent = "Failed: " + e.message;
+            setConnBusy(true);
+            noticeHost.textContent = "";
+            saveMsg.textContent = "Removing stored secret\u2026";
+            request("POST", { action: "clear_password" }).then(function () {
+                pendingNotice = {
+                    section: "connection",
+                    kind: "rk-warn",
+                    title: "Stored secret removed.",
+                    lines: ["Save a new secret before running authenticated requests."]
+                };
+                restoreFocusId = "rk-ai-password";
+                load();
+            }).catch(function (e) {
+                setConnBusy(false);
+                saveMsg.textContent = "";
+                noticeHost.textContent = "";
+                noticeHost.appendChild(buildNoticeBox({
+                    kind: "rk-bad",
+                    title: "Could not remove secret.",
+                    lines: [e.message]
+                }));
             });
         });
         btns.appendChild(clear);
 
         card.appendChild(btns);
         card.appendChild(saveMsg);
+        if (pendingNotice && pendingNotice.section === "connection") {
+            noticeHost.appendChild(buildNoticeBox(pendingNotice));
+        }
+        card.appendChild(noticeHost);
     }
 
     function renderClassifier(card) {
@@ -396,8 +533,15 @@
             + "Without it the pipeline still works; the model is asked for techniques "
             + "itself, which is slightly less precise."));
         var cfg = state.config;
+        var fieldWrap = el("div", "rk-ai-field");
+        var lab = el("label", null, "Classifier URL (optional)");
+        lab.htmlFor = "rk-ai-bert_url";
+        lab.setAttribute("for", "rk-ai-bert_url");
+        fieldWrap.appendChild(lab);
+
         var row = el("div", "rk-upload");
         var input = el("input", "rk-input");
+        input.id = "rk-ai-bert_url";
         input.type = "text";
         input.value = cfg.bert_url || "";
         input.placeholder = "http://gpu-cve-01.internal:8001";
@@ -407,9 +551,16 @@
         var test = el("button", "rk-btn", "Test classifier");
         test.type = "button";
         var msg = el("div", "rk-dim");
+        msg.setAttribute("role", "status");
+        msg.setAttribute("aria-live", "polite");
         test.addEventListener("click", function () {
+            if (!(form.bert_url.value || "").trim()) {
+                msg.textContent = "Enter a classifier URL first.";
+                form.bert_url.focus();
+                return;
+            }
             test.disabled = true;
-            msg.textContent = "Testing…";
+            msg.textContent = "Testing\u2026";
             request("POST", { action: "test_bert", config: formValues() })
                 .then(function (r) {
                     test.disabled = false;
@@ -423,8 +574,22 @@
                 });
         });
         row.appendChild(test);
-        card.appendChild(row);
+        fieldWrap.appendChild(row);
+        card.appendChild(fieldWrap);
         card.appendChild(msg);
+    }
+
+    function matchingPresetKey(cfg, presets) {
+        var keys = Object.keys(presets || {});
+        for (var i = 0; i < keys.length; i++) {
+            var k = keys[i];
+            var vals = presets[k].values || {};
+            var match = Object.keys(vals).every(function (field) {
+                return String(cfg[field] || "") === String(vals[field]);
+            });
+            if (match) return k;
+        }
+        return "";
     }
 
     function renderHardware(card) {
@@ -433,39 +598,51 @@
             "The pipeline is identical on every card; these numbers are how fast it runs. "
             + "A preset fills the fields and you can edit anything afterwards. The same "
             + "numbers must be set on the GPU box's orchestrator (T2_CONCURRENCY and "
-            + "friends) — the save confirmation spells them out."));
+            + "friends) \u2014 the save confirmation spells them out."));
+
+        var presetWrap = el("div", "rk-ai-field");
+        var presetLab = el("label", null, "Preset");
+        presetLab.htmlFor = "rk-ai-preset";
+        presetLab.setAttribute("for", "rk-ai-preset");
+        presetWrap.appendChild(presetLab);
 
         var row = el("div", "rk-upload");
         var pick = el("select", "rk-select");
-        Object.keys(state.presets).forEach(function (key) {
+        pick.id = "rk-ai-preset";
+        var customOpt = el("option", null, "Custom / choose a preset to fill\u2026");
+        customOpt.value = "";
+        pick.appendChild(customOpt);
+        Object.keys(state.presets || {}).forEach(function (key) {
             var opt = el("option", null, state.presets[key].label);
             opt.value = key;
             pick.appendChild(opt);
         });
-        pick.value = "rtx3060";
+        pick.value = matchingPresetKey(state.config, state.presets);
         pick.addEventListener("change", function () {
-            var preset = state.presets[pick.value];
+            var preset = state.presets && state.presets[pick.value];
             if (!preset) return;
             Object.keys(preset.values).forEach(function (k) {
                 if (form[k]) form[k].value = preset.values[k];
             });
         });
         row.appendChild(pick);
-        card.appendChild(row);
+        presetWrap.appendChild(row);
+        card.appendChild(presetWrap);
 
-        // The pipeline numbers themselves — every PIPELINE_FIELDS entry gets
-        // an input here, which is what formValues() reads on save. The preset
-        // above is only a convenience that fills these; it never overrides
-        // edits silently because it only runs on change.
         var grid = el("div", "rk-ai-grid");
         PIPELINE_FIELDS.forEach(function (f) {
-            var wrap = el("label", "rk-ai-field");
-            wrap.appendChild(el("span", null, f[1]));
+            var wrap = el("div", "rk-ai-field");
+            var id = "rk-ai-" + f[0];
+            var lab = el("label", null, f[1]);
+            lab.htmlFor = id;
+            lab.setAttribute("for", id);
             var input = el("input", "rk-input");
+            input.id = id;
             input.type = "text";
             input.value = state.config[f[0]] || "";
             input.spellcheck = false;
             form[f[0]] = input;
+            wrap.appendChild(lab);
             wrap.appendChild(input);
             grid.appendChild(wrap);
         });
@@ -477,13 +654,19 @@
         var on = state.config.enabled === "1";
         var btn = el("button", "rk-btn rk-btn-primary",
                      on ? "Switch AI analysis OFF" : "Switch AI analysis ON");
+        btn.id = "rk-ai-master-switch";
         btn.type = "button";
         var msg = el("div", "rk-dim");
+        msg.setAttribute("role", "status");
+        msg.setAttribute("aria-live", "polite");
+        var noticeHost = el("div", "rk-ai-switch-notice");
+
         btn.addEventListener("click", function () {
             var cfg = formValues();
             if (!on) {
-                if (!cfg.endpoint_url) {
+                if (!(cfg.endpoint_url || "").trim()) {
                     msg.textContent = "Set the endpoint URL and save the connection first.";
+                    form.endpoint_url.focus();
                     return;
                 }
                 if (!window.confirm(
@@ -498,29 +681,48 @@
                     + "the queue search and the run-health watch are disabled, and no "
                     + "further data is sent. Existing results stay in their index.")) return;
             btn.disabled = true;
-            msg.textContent = "Saving…";
-            request("POST", { action: "set", config: Object.assign(cfg, { enabled: on ? "0" : "1" }) })
+            noticeHost.textContent = "";
+            msg.textContent = "Saving\u2026";
+            var nextOn = !on;
+            var body = { action: "set", config: Object.assign(cfg, { enabled: nextOn ? "1" : "0" }) };
+            if (typedPassword()) body.password = typedPassword();
+            request("POST", body)
                 .then(function (r) {
-                    btn.disabled = false;
-                    msg.textContent = (r.reminders || []).join(" ");
+                    pendingNotice = {
+                        section: "switch",
+                        kind: nextOn ? "rk-good" : "rk-warn",
+                        title: nextOn ? "Saved. AI analysis is now ON." : "Saved. AI analysis is now OFF.",
+                        lines: (r.reminders || [])
+                    };
+                    restoreFocusId = "rk-ai-master-switch";
                     load();
                 })
                 .catch(function (e) {
                     btn.disabled = false;
-                    msg.textContent = "Failed: " + e.message;
+                    msg.textContent = "";
+                    noticeHost.textContent = "";
+                    noticeHost.appendChild(buildNoticeBox({
+                        kind: "rk-bad",
+                        title: "Not changed.",
+                        lines: [e.message]
+                    }));
                 });
         });
         card.appendChild(btn);
         card.appendChild(msg);
+        if (pendingNotice && pendingNotice.section === "switch") {
+            noticeHost.appendChild(buildNoticeBox(pendingNotice));
+        }
+        card.appendChild(noticeHost);
     }
 
     function renderContract(card) {
         card.appendChild(el("h4", null, "What the GPU box reads and writes"));
         var c = state.contract;
         var dl = el("dl", "rk-facts");
-        [["Queue index", c.candidates_index_macro + " → " + c.candidate_sourcetype],
-         ["Results index", c.prioritized_index_macro + " → " + c.prioritized_sourcetype],
-         ["Alerts index", c.alerts_index_macro + " → " + c.alerts_sourcetype]
+        [["Queue index", c.candidates_index_macro + " \u2192 " + c.candidate_sourcetype],
+         ["Results index", c.prioritized_index_macro + " \u2192 " + c.prioritized_sourcetype],
+         ["Alerts index", c.alerts_index_macro + " \u2192 " + c.alerts_sourcetype]
         ].forEach(function (pair) {
             dl.appendChild(el("dt", null, pair[0]));
             dl.appendChild(el("dd", null, pair[1]));
@@ -548,13 +750,13 @@
             ["Together AI", "https://api.together.xyz/v1",
              "hosted Qwen and DeepSeek open-weight models"],
             ["Ollama, local", "http://127.0.0.1:11434/v1",
-             "any GGUF model pulled locally — a laptop can stand in for the GPU box at "
+             "any GGUF model pulled locally \u2014 a laptop can stand in for the GPU box at "
              + "small scale"]
         ].forEach(function (hub) {
             var li = el("li");
-            li.appendChild(el("b", null, hub[0] + " — "));
+            li.appendChild(el("b", null, hub[0] + " \u2014 "));
             li.appendChild(el("code", null, hub[1]));
-            li.appendChild(document.createTextNode(" · " + hub[2]));
+            li.appendChild(document.createTextNode(" \u00b7 " + hub[2]));
             ul.appendChild(li);
         });
         card.appendChild(ul);
@@ -567,6 +769,7 @@
     }
 
     function render() {
+        form = {};
         root.textContent = "";
         var status = el("div", "rk-card");
         status.appendChild(el("h3", null, "AI analysis pipeline"));
@@ -594,6 +797,15 @@
         hubs.appendChild(el("h3", null, "Testing without the GPU box"));
         renderHubs(hubs);
         root.appendChild(hubs);
+
+        pendingNotice = null;
+        if (restoreFocusId) {
+            var target = document.getElementById(restoreFocusId);
+            restoreFocusId = null;
+            if (target && typeof target.focus === "function" && !target.disabled) {
+                target.focus();
+            }
+        }
     }
 
     function load() {
@@ -602,7 +814,9 @@
             render();
         }).catch(function (err) {
             root.textContent = "";
-            var box = el("div", "rk-status rk-bad");
+            var box = el("div", "rk-status rk-bad rk-status-live");
+            box.setAttribute("role", "status");
+            box.setAttribute("aria-live", "polite");
             box.appendChild(el("b", null, "Could not read the AI configuration. "));
             box.appendChild(el("span", null, err.message));
             box.appendChild(el("div", "rk-dim",

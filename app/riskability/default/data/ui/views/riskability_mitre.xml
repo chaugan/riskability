@@ -57,22 +57,16 @@
        Each filter still needs an "everything" value, because a search token
        cannot be conditional: the panels are malformed until the token exists. -->
   <init>
-    <set token="tech_filter">technique=*</set>
-    <set token="cwe_filter">cwe=*</set>
+    <set token="tech_id_tok">*</set>
+    <set token="tech_name_filter_tok">*</set>
+    <set token="cwe_val_tok">*</set>
     <set token="tech_label">every technique</set>
     <set token="cwe_label"></set>
-    <!-- Blank, unlike tech_label, which reads "every technique" so panel
-         titles stay grammatical. A note that a panel is filtered has to say
-         nothing when it is not, or every panel claims to show a subset. -->
     <set token="drill_note"></set>
-      <!-- Platform filter defaults to keeping everything until the token search
-           below resolves the selected host's OS. A missing token would break the
-           matrix filter regex, so it must exist from the first render, and
-           keep-all is the safe default: never hide a technique before we know. -->
-      <set token="host_plat_re">Windows|Linux|macOS</set>
-      <set token="host_plat_label">all platforms</set>
-      <set token="matrix_fleet_q"></set>
-    </init>
+    <set token="host_plat_re">Windows|Linux|macOS</set>
+    <set token="host_plat_label">all platforms</set>
+    <set token="matrix_fleet_q"></set>
+  </init>
 
     <!-- The ATT&CK platform families present in the selected host scope, resolved
          once and shared by every panel through a token. A pure Linux fleet
@@ -95,7 +89,7 @@
   <row>
     <panel>
       <html>
-        <div class="rk-status rk-warn" style="margin:0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:0">
           <b>This page shows exposure, not attack evidence.</b>
           <span>
             CVE &#8594; CWE &#8594; CAPEC &#8594; ATT&amp;CK technique is a published MITRE mapping:
@@ -184,7 +178,7 @@
           <option name="riskability.riskability_chart.emptyText">No known-exploited CVE in this scope maps to a technique in MITRE's KEV mapping. That is not a clean bill of health: it means none of your KEV findings are among the ones CTID has mapped so far.</option>
         </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>This panel is a floor, not a full picture.</b>
             <span>
               It shows only known-exploited CVEs that MITRE's Center for Threat-Informed Defense has
@@ -232,7 +226,7 @@
           </drilldown>
         </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>Measured configuration, counted in mechanisms, not a vulnerability finding.</b>
             <span>
               Each bar is a persistence or privilege mechanism the collector read directly from
@@ -285,7 +279,7 @@
           <option name="riskability.riskability_grid.emptyText">Nothing behind this bar at the current host filter. Changing the host after clicking can leave this pointing at a bar that no longer exists; click the chart again.</option>
         </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>These are mechanisms, not findings.</b>
             <span>
               Each row is something the host is configured to run, read directly from disk.
@@ -339,24 +333,26 @@
            so this search does not dispatch at all when a host is picked. -->
       <search id="rk_matrix_fleet">
         <query>| inputlookup riskability_techstate_lookup
-| eval rk_gate = "$matrix_fleet_q$"
-| eval rk_want = if("$src_tok$" = "*", "any", "$src_tok$")
+| eval rk_gate = $matrix_fleet_q|s$
+| eval rk_want = if($src_tok|s$ = "*", "any", $src_tok|s$)
 | where map_source = rk_want
 | search confidence=$conf_tok|s$
 | stats sum(cves) AS cves, values(platforms) AS rk_pf BY tactic_name, tactic_order, technique_name, technique
 | eval rk_has_hostos = if(match(rk_pf, "(?i)Windows|Linux|macOS"), 1, 0)
-| eval rk_in_scope = if(match(rk_pf, "(?i)($host_plat_re$)"), 1, 0)
+| eval rk_plat_re = "(?i)(" . $host_plat_re|s$ . ")"
+| eval rk_in_scope = if(match(rk_pf, rk_plat_re), 1, 0)
 | where rk_has_hostos = 0 OR rk_in_scope = 1</query>
       </search>
       <!-- Host view: live, because one host is small and deserves to be
            second-accurate rather than an hour old. -->
       <search id="rk_matrix">
         <query>| `riskability_attack_matrix_for($host_tok|s$, $conf_tok|s$)`
-| eval rk_gate = "$matrix_host_q$"
+| eval rk_gate = $matrix_host_q|s$
 | search map_source=$src_tok|s$
 | stats dc(cve_id) AS cves, values(platforms) AS rk_pf BY tactic_name, tactic_order, technique_name, technique
 | eval rk_has_hostos = if(match(rk_pf, "(?i)Windows|Linux|macOS"), 1, 0)
-| eval rk_in_scope = if(match(rk_pf, "(?i)($host_plat_re$)"), 1, 0)
+| eval rk_plat_re = "(?i)(" . $host_plat_re|s$ . ")"
+| eval rk_in_scope = if(match(rk_pf, rk_plat_re), 1, 0)
 | where rk_has_hostos = 0 OR rk_in_scope = 1</query>
       </search>
       <viz type="riskability.riskability_chart" depends="$matrix_fleet_q$">
@@ -374,7 +370,8 @@
         <option name="height">1040</option>
         <drilldown>
           <set token="tech_name_tok">$row.technique_name$</set>
-          <set token="tech_filter">technique_name="$row.technique_name$"</set>
+          <set token="tech_id_tok">*</set>
+          <set token="tech_name_filter_tok">$row.technique_name$</set>
           <set token="tech_label">$row.technique_name$</set>
           <set token="drill_note">technique $row.technique_name$</set>
           <set token="any_filter">1</set>
@@ -396,7 +393,8 @@
         <option name="height">1040</option>
         <drilldown>
           <set token="tech_name_tok">$row.technique_name$</set>
-          <set token="tech_filter">technique_name="$row.technique_name$"</set>
+          <set token="tech_id_tok">*</set>
+          <set token="tech_name_filter_tok">$row.technique_name$</set>
           <set token="tech_label">$row.technique_name$</set>
           <set token="drill_note">technique $row.technique_name$</set>
           <set token="any_filter">1</set>
@@ -476,7 +474,7 @@
         </div>
       </html>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>An empty matrix means the tactic mapping is missing.</b>
           <span>
             The grid needs MITRE's technique-to-tactic mapping, carried only by bundles a
@@ -488,7 +486,7 @@
         </div>
       </html>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Filtered to $host_plat_label$.</b>
           <span>
             A technique that can only run on an operating system this scope does not include is
@@ -514,20 +512,22 @@
         values(cwe) AS weaknesses, max(epss) AS peak_epss, values(platforms) AS rk_pf
         BY technique, technique_name
 | eval rk_has_hostos = if(match(rk_pf, "(?i)Windows|Linux|macOS"), 1, 0)
-| eval rk_in_scope = if(match(rk_pf, "(?i)($host_plat_re$)"), 1, 0)
+| eval rk_plat_re = "(?i)(" . $host_plat_re|s$ . ")"
+| eval rk_in_scope = if(match(rk_pf, rk_plat_re), 1, 0)
 | where rk_has_hostos = 0 OR rk_in_scope = 1
 | eval platforms = if(rk_pf="", "any (no host OS named)", mvjoin(rk_pf, ", "))
-| eval peak_epss = round(peak_epss, 4)
+| eval peak_epss_pct = if(isnotnull(peak_epss), round(tonumber(peak_epss) * 100, 1), null())
 | sort 50000 - cves
-| table technique, technique_name, cves, hosts, packages, weaknesses, peak_epss, platforms
+| table technique, technique_name, cves, hosts, packages, weaknesses, peak_epss_pct, platforms
 | rename technique AS "Technique", technique_name AS "Name", cves AS "CVEs",
          hosts AS "Hosts", packages AS "Packages", weaknesses AS "Via CWE",
-         peak_epss AS "Peak EPSS", platforms AS "Runs on"</query>
+         peak_epss_pct AS "Peak EPSS %", platforms AS "Runs on"</query>
         </search>
         <drilldown>
           <set token="tech_tok">$row.Technique$</set>
           <set token="tech_name_tok">$row.Name$</set>
-          <set token="tech_filter">technique="$row.Technique$"</set>
+          <set token="tech_id_tok">$row.Technique$</set>
+          <set token="tech_name_filter_tok">*</set>
           <set token="tech_label">$row.Technique$</set>
           <set token="drill_note">technique $row.Technique$</set>
           <set token="any_filter">1</set>
@@ -536,7 +536,7 @@
         <option name="riskability.riskability_grid.emptyText">No open finding maps to a technique. Most CVEs carry no CWE: usually a mapping gap, not an absence of exposure.</option>
       </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>Ordered by how many CVEs, not by whether they can be reached.</b>
             <span>
               The rank is the count of distinct open CVEs mapping to each technique, so a technique
@@ -575,14 +575,14 @@
         <option name="height">400</option>
         <drilldown>
           <set token="cwe_tok">$row.cwe$</set>
-          <set token="cwe_filter">cwe="$row.cwe$"</set>
+          <set token="cwe_val_tok">$row.cwe$</set>
           <set token="cwe_label"> and $row.cwe$</set>
           <set token="drill_note">weakness $row.cwe$</set>
           <set token="any_filter">1</set>
         </drilldown>
       </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>Area is CVEs carrying the weakness, not severity.</b>
             <span>
               The treemap draws the 40 largest weakness classes, sized by how many open CVEs
@@ -610,7 +610,7 @@
         <option name="riskability.riskability_grid.emptyText">No open findings to classify.</option>
       </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>The "no CWE recorded" row is this page's blind spot, not a footnote.</b>
             <span>
               Every panel here starts from a CVE's weakness class, so a finding with no CWE cannot
@@ -630,7 +630,7 @@
       <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_attack_surface_for($host_tok|s$, $conf_tok|s$)`
-| search $tech_filter$ $cwe_filter$
+| search technique=$tech_id_tok|s$ technique_name=$tech_name_filter_tok|s$ cwe=$cwe_val_tok|s$
 | stats dc(cve_id) AS cves BY cwe, technique_name
 | sort 50000 - cves
 | head 25</query>
@@ -641,16 +641,17 @@
         <option name="riskability.riskability_chart.emptyText">No open finding has a CWE that MITRE links to a technique.</option>
         <option name="height">920</option>
         <drilldown>
-          <set token="cwe_filter">cwe="$row.cwe$"</set>
+          <set token="cwe_val_tok">$row.cwe$</set>
           <set token="cwe_label"> and $row.cwe$</set>
-          <set token="tech_filter">technique_name="$row.technique_name$"</set>
+          <set token="tech_id_tok">*</set>
+          <set token="tech_name_filter_tok">$row.technique_name$</set>
           <set token="tech_label">$row.technique_name$</set>
           <set token="drill_note">$row.cwe$ leading to $row.technique_name$</set>
           <set token="any_filter">1</set>
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status rk-warn" style="margin:8px 0 0">
+        <div class="rk-status rk-warn rk-help-note" style="margin:8px 0 0">
           <b>Ribbon widths do not sum.</b>
           <span>
             One weakness can enable several techniques, so a CVE is drawn once per technique
@@ -669,7 +670,7 @@
       <viz type="riskability.riskability_chart">
         <search>
           <query>| `riskability_attack_surface_for($host_tok|s$, $conf_tok|s$)`
-| search $tech_filter$ $cwe_filter$
+| search technique=$tech_id_tok|s$ technique_name=$tech_name_filter_tok|s$ cwe=$cwe_val_tok|s$
 | stats min(epss) AS lo, perc25(epss) AS q1, median(epss) AS med,
         perc75(epss) AS q3, max(epss) AS hi, dc(cve_id) AS cves
         BY technique_name
@@ -679,19 +680,22 @@
 | fields technique_name, lo, q1, med, q3, hi</query>
         </search>
         <option name="riskability.riskability_chart.chartType">boxplot</option>
+        <option name="riskability.riskability_chart.colorScale">epss</option>
+        <option name="riskability.riskability_chart.valueUnit">%</option>
         <option name="riskability.riskability_chart.filterNote">$drill_note$</option>
-        <option name="riskability.riskability_chart.valueLabel">EPSS</option>
+        <option name="riskability.riskability_chart.valueLabel">EPSS %</option>
         <option name="riskability.riskability_chart.emptyText">Not enough scored CVEs per technique to plot a distribution. EPSS comes from the feed; without it in the bundle there is nothing to plot.</option>
         <option name="height">504</option>
         <drilldown>
-          <set token="tech_filter">technique_name="$row.technique_name$"</set>
+          <set token="tech_id_tok">*</set>
+          <set token="tech_name_filter_tok">$row.technique_name$</set>
           <set token="tech_label">$row.technique_name$</set>
           <set token="drill_note">technique $row.technique_name$</set>
           <set token="any_filter">1</set>
         </drilldown>
       </viz>
       <html>
-        <div class="rk-status" style="margin:8px 0 0">
+        <div class="rk-status rk-help-note" style="margin:8px 0 0">
           <b>Boxes show the EPSS spread per technique, not its peak.</b>
           <span>
             The table above reports each technique's highest EPSS, which one CVE can
@@ -754,17 +758,19 @@
       <viz type="riskability.riskability_grid">
         <search>
           <query>| `riskability_attack_surface_detail_for($host_tok|s$, $conf_tok|s$)`
-| search $tech_filter$ $cwe_filter$
-| eval root = if(scope_id!="", scope_id, "host")
-| eval installed_version = last_version
-| table cve_id, title, severity, epss, package, installed_version, fixed_version,
-          hostname, root, technique, technique_name, cwe, via_capec
-  | sort 50000 technique, - epss
-  | rename cve_id AS "CVE", title AS "What it is", severity AS "Severity", epss AS "EPSS",
-           package AS "Package", installed_version AS "Installed",
-           fixed_version AS "Fixed in", hostname AS "Host", root AS "Root",
-           technique AS "Technique", technique_name AS "Technique name",
-           cwe AS "CWE", via_capec AS "Via CAPEC"</query>
+| search technique=$tech_id_tok|s$ technique_name=$tech_name_filter_tok|s$ cwe=$cwe_val_tok|s$
+| eval root = if(isnull(scope_id) OR scope_id="" OR scope_id="/", "host", scope_id)
+| eval installed_version = coalesce(last_version, current_version, "version unavailable")
+| eval epss_pct = if(isnotnull(epss) AND epss!="", round(tonumber(epss) * 100, 1), null())
+| eval rk_epss_sort = coalesce(epss_pct, -1)
+| sort 50000 technique, - rk_epss_sort
+| table cve_id, title, severity, epss_pct, package, installed_version, fixed_version,
+        hostname, root, technique, technique_name, cwe, via_capec
+| rename cve_id AS "CVE", title AS "What it is", severity AS "Severity", epss_pct AS "EPSS %",
+         package AS "Package", installed_version AS "Installed",
+         fixed_version AS "Fixed in", hostname AS "Host", root AS "Root",
+         technique AS "Technique", technique_name AS "Technique name",
+         cwe AS "CWE", via_capec AS "Via CAPEC"</query>
           </search>
         <option name="riskability.riskability_grid.filterNote">$drill_note$</option>
         <option name="riskability.riskability_grid.drilldown">disabled</option>
@@ -798,7 +804,7 @@
           </drilldown>
         </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>The bar is techniques covered, coloured by reach.</b>
             <span>
               Each mitigation is ranked by how many distinct ATT&amp;CK techniques it would address
@@ -846,7 +852,7 @@
           <option name="riskability.riskability_grid.emptyText">Nothing behind this bar at the current filters. Changing Host or Confidence after clicking can leave this pointing at a control that no longer appears; click the chart again.</option>
         </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>Coverage, split by how reachable the findings behind it are.</b>
             <span>
               The rows that answer the network are the ones this control earns its place on.
@@ -912,7 +918,7 @@
           <option name="riskability.riskability_grid.emptyText">No open finding maps to a CAPEC attack pattern in this scope.</option>
         </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>Observed on the left, MITRE's generic rating on the right.</b>
             <span>
               "Reachable here" is measured on your fleet: whether a copy of the vulnerable package
@@ -973,7 +979,7 @@
           <option name="riskability.riskability_grid.emptyText">Nothing behind this pattern at the current filters. Changing Host or Confidence after clicking can leave this pointing at a pattern that no longer appears; click the table again.</option>
         </viz>
         <html>
-          <div class="rk-status" style="margin:8px 0 0">
+          <div class="rk-status rk-help-note" style="margin:8px 0 0">
             <b>These are the findings the pattern was counted from.</b>
             <span>
               One row per host, package and CVE. <b>Where</b> separates a copy inside a container

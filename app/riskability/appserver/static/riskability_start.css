@@ -4,39 +4,39 @@
 
 .rk-start-lede { max-width: 900px; }
 .rk-start-lede h2 {
-    color: #f2f4f5; font-size: 18px; line-height: 1.45; font-weight: 600;
+    color: var(--rk-ink); font-size: 18px; line-height: 1.45; font-weight: 600;
     margin: 4px 0 12px;
 }
-.rk-start-lede p { color: #d5d8dc; font-size: 13px; line-height: 1.6; margin: 0 0 10px; }
+.rk-start-lede p { color: var(--rk-body); font-size: 13px; line-height: 1.6; margin: 0 0 10px; }
 .rk-start-honest {
-    border-left: 3px solid #f8be34; background: #2c2f34;
+    border-left: 3px solid #f8be34; background: var(--rk-control);
     padding: 10px 14px; border-radius: 3px;
 }
-.rk-start-honest b { color: #f8be34; }
+.rk-start-honest b { color: var(--rk-warning); }
 
 .rk-start-note {
-    color: #9aa4ae; font-size: 12px; line-height: 1.55; margin: 6px 0 0;
+    color: var(--rk-muted); font-size: 12px; line-height: 1.55; margin: 6px 0 0;
     max-width: 1000px;
 }
-.rk-start-note b { color: #d5d8dc; }
+.rk-start-note b { color: var(--rk-body); }
 
 /* --- how a finding is made ------------------------------------------- */
 .rk-start-flow { display: flex; flex-wrap: wrap; gap: 18px; }
 .rk-step {
     display: flex; gap: 12px; flex: 1 1 380px; min-width: 320px;
-    background: #23272e; border: 1px solid #33383f; border-radius: 4px;
+    background: #23272e; border: 1px solid var(--rk-rule); border-radius: 4px;
     padding: 14px 16px;
 }
 .rk-step-n {
     flex: 0 0 26px; height: 26px; border-radius: 13px;
-    background: #8B1A1A; color: #f2f4f5;
+    background: #8B1A1A; color: var(--rk-ink);
     display: flex; align-items: center; justify-content: center;
     font-size: 13px; font-weight: 700;
 }
-.rk-step b { color: #f2f4f5; font-size: 13px; }
-.rk-step p { color: #9aa4ae; font-size: 12px; line-height: 1.55; margin: 5px 0 0; }
+.rk-step b { color: var(--rk-ink); font-size: 13px; }
+.rk-step p { color: var(--rk-muted); font-size: 12px; line-height: 1.55; margin: 5px 0 0; }
 .rk-step code {
-    background: #1a1d21; color: #d5d8dc; padding: 1px 5px;
+    background: var(--rk-surface); color: var(--rk-body); padding: 1px 5px;
     border-radius: 2px; font-size: 11px;
 }
 
@@ -47,25 +47,25 @@
 }
 .rk-node {
     flex: 1 1 150px; min-width: 130px;
-    background: #23272e; border: 1px solid #46474a; border-radius: 4px;
+    background: #23272e; border: 1px solid var(--rk-control-edge); border-radius: 4px;
     padding: 12px 14px; text-align: center;
 }
 /* The last box is the one people over-read, so it is the one that is
    visually softest rather than loudest. */
-.rk-node-end { border-color: #33383f; background: #212327; }
-.rk-node-t { color: #f2f4f5; font-size: 14px; font-weight: 700; letter-spacing: 0.3px; }
-.rk-node-s { color: #9aa4ae; font-size: 11px; line-height: 1.5; margin-top: 5px; }
+.rk-node-end { border-color: var(--rk-rule); background: #212327; }
+.rk-node-t { color: var(--rk-ink); font-size: 14px; font-weight: 700; letter-spacing: 0.3px; }
+.rk-node-s { color: var(--rk-muted); font-size: 11px; line-height: 1.5; margin-top: 5px; }
 .rk-hop {
     flex: 0 0 108px; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 2px;
 }
 .rk-hop-arrow { color: #708794; font-size: 17px; line-height: 1; }
-.rk-hop-l { color: #f8be34; font-size: 10px; text-align: center; line-height: 1.35; }
+.rk-hop-l { color: var(--rk-warning); font-size: 10px; text-align: center; line-height: 1.35; }
 .rk-funnel-warn {
-    color: #d5d8dc; font-size: 12px; line-height: 1.6;
+    color: var(--rk-body); font-size: 12px; line-height: 1.6;
     max-width: 1000px; margin: 0 0 8px;
 }
-.rk-funnel-warn b { color: #f2f4f5; }
+.rk-funnel-warn b { color: var(--rk-ink); }
 
 /* --- where to go ------------------------------------------------------ */
 /* A two-column grid rather than an inline-block with a min-width: with the
@@ -76,16 +76,16 @@
     max-width: 1000px; align-items: baseline;
 }
 .rk-guide-item { display: contents; font-size: 12px; line-height: 1.55; }
-.rk-guide-item b { color: #f2f4f5; }
-.rk-guide-item span { color: #9aa4ae; }
+.rk-guide-item b { color: var(--rk-ink); }
+.rk-guide-item span { color: var(--rk-muted); }
 
 /* --- glossary --------------------------------------------------------- */
 .rk-glossary dl {
     display: grid; grid-template-columns: 140px 1fr; gap: 6px 18px;
     margin: 0; max-width: 1000px;
 }
-.rk-glossary dt { color: #f2f4f5; font-size: 12px; font-weight: 600; }
-.rk-glossary dd { color: #9aa4ae; font-size: 12px; line-height: 1.55; margin: 0; }
+.rk-glossary dt { color: var(--rk-ink); font-size: 12px; font-weight: 600; }
+.rk-glossary dd { color: var(--rk-muted); font-size: 12px; line-height: 1.55; margin: 0; }
 
 /* The fleet contact card. Was a one row table whose last column was a 300
    character paragraph; a table cell is the wrong container for prose. */
@@ -94,23 +94,23 @@
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 14px 24px;
     padding: 16px 18px;
-    background: #1a1d21;
-    border: 1px solid #2b3238;
+    background: var(--rk-surface);
+    border: 1px solid var(--rk-edge);
     border-radius: 3px;
 }
-.rk-fleet-count span { display: block; color: #9aa2ab; font-size: 11px; margin-bottom: 3px; }
+.rk-fleet-count span { display: block; color: var(--rk-muted); font-size: 11px; margin-bottom: 3px; }
 .rk-fleet-count b {
-    display: block; color: #f2f4f5; font-size: 22px;
+    display: block; color: var(--rk-ink); font-size: 22px;
     font-weight: 600; font-variant-numeric: tabular-nums;
 }
 /* The one signal on this card that must survive being text: green at zero
    quiet hosts, red at one or more, as the table cell was. */
-.rk-fleet-calm b, .rk-fleet-none b, .rk-fleet-unlearned b { color: #6db56b; }
-.rk-fleet-late b { color: #dc4e41; }
+.rk-fleet-calm b, .rk-fleet-none b, .rk-fleet-unlearned b { color: var(--rk-good); }
+.rk-fleet-late b { color: var(--rk-danger); }
 .rk-fleet-verdict {
     grid-column: 1 / -1; margin: 0;
-    border-top: 1px solid #2b3238; padding-top: 12px;
-    color: #d5d8dc; font-size: 12px; line-height: 1.5;
+    border-top: 1px solid var(--rk-edge); padding-top: 12px;
+    color: var(--rk-body); font-size: 12px; line-height: 1.5;
 }
 @media (max-width: 900px) { .rk-fleet { grid-template-columns: 1fr 1fr; } }
 
@@ -118,11 +118,11 @@
    show. Same weight as the fleet card's footer, since it is the same kind of
    thing: a fact that did not fit the picture above it. */
 .rk-offhour {
-    border-top: 1px solid #2b3238;
+    border-top: 1px solid var(--rk-edge);
     margin-top: 6px;
     padding-top: 9px;
-    color: #9aa2ab;
+    color: var(--rk-muted);
     font-size: 11px;
     line-height: 1.6;
 }
-.rk-offhour b { color: #f2f4f5; font-weight: 600; }
+.rk-offhour b { color: var(--rk-ink); font-weight: 600; }

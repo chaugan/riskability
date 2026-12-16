@@ -7,15 +7,15 @@
 
 Settings live in riskability_firewall.conf [settings], written through
 splunkd's conf API so a search head cluster replicates them. On every save
-the five riskability_fw_* macros are regenerated from the settings by
+the riskability_fw_* macros are regenerated from the settings by
 riskability.firewall and written the same way. That is the whole mechanism:
 one source of truth a person edits, five derived definitions nobody edits,
 and both halves reach every search head the same way.
 
-"test" runs the generated edge reduction over the last day, bounded, and
-returns how many edges it found and how new the newest is. It runs as the
-caller and writes nothing, so an administrator can try a field mapping
-before it becomes what the assess job reads.
+"test" and "preview" run bounded 24-hour validation checks (capped in rows and
+execution time, with no 90-day fallback) as the caller and write nothing, so an
+administrator can try a field mapping safely on large enterprise sites before
+saving.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
 
@@ -140,25 +139,14 @@ class FirewallHandler(PersistentServerConnectionApplication):
                          body={"perms.read": "*" if configured else "admin,sc_admin",
                                "owner": "nobody", "sharing": "app"})
 
-    def _heal_mirror(self, service, settings):
-        """Re-assert the two ACLs from the settings when they disagree, on
-        every admin read of the settings; costs two reads when they agree."""
-        want = firewall.configured(settings)
-        for view in self.NET_VIEWS:
-            state = self._view_open(service, view)
-            if state is not None and state != want:
-                try:
-                    self._mirror_configured(service, want)
-                except Exception:
-                    pass
-                return
-
     def _get(self, service):
         settings = self._read(service)
-        self._heal_mirror(service, settings)
+        # A lagging member may see an older setting. Never write ACLs on GET.
+        want = firewall.configured(settings)
+        pending = any(self._view_open(service, view) == (not want) for view in self.NET_VIEWS)
         return _reply(200, {
             "config": settings,
-            "configured": firewall.configured(settings),
+            "configured": want, "view_sync_pending": pending,
             "macros": self._macro_state(service, settings),
             "defaults": firewall.defaults(),
         })
@@ -182,53 +170,54 @@ class FirewallHandler(PersistentServerConnectionApplication):
     def _test(self, service, config):
         clean = firewall.validate(config)
         if not firewall.configured(clean):
-            raise ValueError("name an index before testing")
+            raise ValueError("configure a firewall source before testing")
         query = firewall.test_search(clean)
-        # The window is the feed's own staleness setting, not a fixed day. The
-        # assess job calls the feed stale when its newest edge is older than
-        # stale_days, so that is the window in which edges have to exist for
-        # the pipeline to use them, and it is what a test should look at. A
-        # fixed day reported "0 edges, check your field names" on a source
-        # whose mapping was right and whose newest event was six days old.
-        days = int(clean["stale_days"])
-        row = self._run_one(service, query, "-%dd" % days, clean)
+        # Always run a single bounded validation check over the last 24 hours
+        # (never a multi-week stale_days scan or a 90-day fallback). On large
+        # enterprise firewall volumes a 90-day blocking search from a REST
+        # handler exhausts indexer/search-head budget and times out.
+        hours = firewall.TEST_WINDOW_HOURS
+        row = self._run_one(service, query, "-%dh" % hours, clean)
         edges = int(row.get("edges") or 0)
-        out = {"query": query, "window_days": days, "edges": edges,
-               "sources": int(row.get("sources") or 0),
-               "destinations": int(row.get("destinations") or 0),
-               "newest_edge": row.get("newest_edge")}
+        out = {
+            "query": query,
+            "window_days": max(1, hours // 24),
+            "window_hours": hours,
+            "bounded": True,
+            "max_rows": firewall.VALIDATION_MAX_ROWS,
+            "max_time": firewall.VALIDATION_MAX_TIME,
+            "edges": edges,
+            "sources": int(row.get("sources") or 0),
+            "destinations": int(row.get("destinations") or 0),
+            "newest_edge": row.get("newest_edge"),
+        }
         if edges:
-            out["verdict"] = "the source yields permitted edges within the last %d days" % days
-            return _reply(200, out)
-        # Nothing in the window. Before blaming the mapping, look further back:
-        # if edges exist at all, the mapping is right and the DATA is old, which
-        # is a different problem with a different fix.
-        wide = self._run_one(service, query, "-90d", clean)
-        older = int(wide.get("edges") or 0)
-        out["edges_90d"] = older
-        if older:
-            newest = wide.get("newest_edge")
-            out["newest_edge"] = newest
-            try:
-                age = (time.time() - float(newest)) / 86400.0
-                age_text = "%.1f days old" % age
-            except (TypeError, ValueError):
-                age_text = "older than %d days" % days
-            out["verdict"] = ("the mapping works: %d edges exist in the last 90 days, but the newest "
-                              "is %s, outside the %d day staleness window. Either the source has "
-                              "stopped receiving flows, or raise \"feed stale after\" if this feed "
-                              "is expected to be that quiet. The field names are not the problem."
-                              % (older, age_text, days))
+            out["verdict"] = (
+                "the source yields permitted edges within the bounded last %d hours "
+                "(sampled up to %d input rows, %ds time cap)"
+                % (hours, firewall.VALIDATION_MAX_ROWS, firewall.VALIDATION_MAX_TIME)
+            )
         else:
-            out["verdict"] = ("no permitted edges in the last 90 days. Check the index or model, "
-                              "the sourcetype, the action value and the field names; Show top "
-                              "100 edges will list what the reduction sees.")
+            out["verdict"] = (
+                "no permitted edges found in the bounded last %d hours (no 90-day "
+                "fallback is run to protect large sites). Check the index or "
+                "accelerated data model, sourcetype, action value, field names, and "
+                "whether recent permitted flows or acceleration summaries exist."
+                % hours
+            )
         return _reply(200, out)
 
     def _run_one(self, service, query, earliest, clean) -> dict:
         try:
-            job = service.jobs.create(query, earliest_time=earliest, latest_time="now",
-                                      exec_mode="blocking", max_count=10)
+            job = service.jobs.create(
+                query,
+                earliest_time=earliest,
+                latest_time="now",
+                exec_mode="blocking",
+                max_count=10,
+                max_time=firewall.VALIDATION_MAX_TIME,
+                auto_cancel=firewall.VALIDATION_MAX_TIME * 2,
+            )
             for item in results.JSONResultsReader(job.results(output_mode="json", count=10)):
                 if isinstance(item, dict):
                     return item
@@ -243,20 +232,27 @@ class FirewallHandler(PersistentServerConnectionApplication):
         return {}
 
     def _preview(self, service, config, limit):
-        """Top edges over the last day, as the reduction produces them."""
+        """Bounded top edges over the last 24 hours, as the reduction produces them."""
         clean = firewall.validate(config)
         if not firewall.configured(clean):
-            raise ValueError("name a source before previewing")
+            raise ValueError("configure a firewall source before previewing")
         try:
-            n = max(1, min(int(limit or 100), 500))
+            n = max(1, min(int(limit or firewall.PREVIEW_MAX_LIMIT), firewall.PREVIEW_MAX_LIMIT))
         except (TypeError, ValueError):
-            n = 100
+            n = firewall.PREVIEW_MAX_LIMIT
+        hours = firewall.PREVIEW_WINDOW_HOURS
         query = firewall.preview_search(clean, n)
         rows = []
         try:
-            job = service.jobs.create(query, earliest_time="-%dd" % int(clean["stale_days"]),
-                                      latest_time="now",
-                                      exec_mode="blocking", max_count=n)
+            job = service.jobs.create(
+                query,
+                earliest_time="-%dh" % hours,
+                latest_time="now",
+                exec_mode="blocking",
+                max_count=n,
+                max_time=firewall.VALIDATION_MAX_TIME,
+                auto_cancel=firewall.VALIDATION_MAX_TIME * 2,
+            )
             for item in results.JSONResultsReader(job.results(output_mode="json", count=n)):
                 if isinstance(item, dict):
                     rows.append({k: item.get(k) for k in
@@ -264,8 +260,17 @@ class FirewallHandler(PersistentServerConnectionApplication):
                                   "first_seen", "last_seen")})
         except Exception as exc:
             raise ValueError(_search_refusal(exc, clean))
-        return _reply(200, {"query": query, "limit": n, "rows": rows,
-                            "returned": len(rows), "window_days": int(clean["stale_days"])})
+        return _reply(200, {
+            "query": query,
+            "limit": n,
+            "rows": rows,
+            "returned": len(rows),
+            "window_days": max(1, hours // 24),
+            "window_hours": hours,
+            "bounded": True,
+            "max_rows": firewall.VALIDATION_MAX_ROWS,
+            "max_time": firewall.VALIDATION_MAX_TIME,
+        })
 
     # -- plumbing ----------------------------------------------------------
     def _service(self, request):
